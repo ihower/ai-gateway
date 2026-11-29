@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -19,6 +20,7 @@ os.environ.setdefault("PPLX_MODEL_DIR", "/mnt/data/models/pplx/pplx-decider-flas
 if not Path(os.environ["PPLX_MODEL_DIR"], "decision_config.json").exists():
     pytest.skip("找不到模型目錄", allow_module_level=True)
 
+import systemone_middleware  # noqa: E402
 from systemone_middleware import SystemOneMiddleware  # noqa: E402
 
 TEMPERATURE = json.loads(Path(os.environ["PPLX_MODEL_DIR"], "decision_config.json").read_text())["temperature"]
@@ -142,6 +144,87 @@ async def test_other_paths_pass_through():
         response = await c.post("/v1/models", json={})
     assert response.json() == {"other": True}
     assert fake.calls[0][0] == "/v1/models"
+
+
+class HangingVLLM:
+    """模擬卡住的 /classify：讀完 body 後像 @with_cancellation 一樣監聽 receive，直到收到 disconnect。
+
+    stubborn=True 時連 disconnect 都不理（永遠不結束），只能被 cancel。
+    """
+
+    def __init__(self, stubborn: bool = False):
+        self.stubborn = stubborn
+        self.started = asyncio.Event()
+        self.disconnected = False
+        self.cancelled = False
+
+    async def __call__(self, scope, receive, send):
+        await receive()
+        self.started.set()
+        try:
+            if self.stubborn:
+                await asyncio.Event().wait()
+            self.disconnected = (await receive())["type"] == "http.disconnect"
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        # @with_cancellation 在 client 斷線後回空的 Response()；middleware 不應採用
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+
+@pytest.mark.anyio
+async def test_classify_timeout_returns_504_and_aborts(monkeypatch):
+    monkeypatch.setenv("CLASSIFY_TIMEOUT", "0.2")
+    fake = HangingVLLM()
+    async with client(SystemOneMiddleware(fake)) as c:
+        response = await c.post("/v1/systemone", json=REQUEST)
+    assert response.status_code == 504
+    assert response.json()["error"] == {"code": 504, "message": "classify timed out after 0.2s", "type": "timeout"}
+    # 透過 disconnect 讓 vLLM 自己取消 request，而不是直接 cancel
+    assert fake.disconnected and not fake.cancelled
+
+
+@pytest.mark.anyio
+async def test_classify_timeout_cancels_app_that_ignores_disconnect(monkeypatch):
+    monkeypatch.setenv("CLASSIFY_TIMEOUT", "0.2")
+    monkeypatch.setattr(systemone_middleware, "ABORT_GRACE_SECONDS", 0.1)
+    fake = HangingVLLM(stubborn=True)
+    async with client(SystemOneMiddleware(fake)) as c:
+        response = await asyncio.wait_for(c.post("/v1/systemone", json=REQUEST), timeout=5)
+    assert response.status_code == 504
+    await asyncio.sleep(0)
+    assert fake.cancelled
+
+
+@pytest.mark.anyio
+async def test_client_disconnect_aborts_classify():
+    fake = HangingVLLM()
+    body = orjson.dumps(REQUEST)
+    sent: list[dict] = []
+    calls = 0
+
+    async def receive():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"type": "http.request", "body": body, "more_body": False}
+        await fake.started.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/v1/systemone", "headers": [], "query_string": b""}
+    await asyncio.wait_for(SystemOneMiddleware(fake)(scope, receive, send), timeout=5)
+    assert fake.disconnected
+    assert sent == []
+
+
+def test_classify_timeout_must_be_positive(monkeypatch):
+    monkeypatch.setenv("CLASSIFY_TIMEOUT", "0")
+    with pytest.raises(ValueError, match="CLASSIFY_TIMEOUT"):
+        SystemOneMiddleware(FakeVLLM())
 
 
 @pytest.fixture

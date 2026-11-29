@@ -2,7 +2,7 @@
 # 以 vLLM 啟動 pplx-decider-flash-v1.3（NVFP4 W4A4，attention 保留 BF16），提供 SystemOne 格式的 POST /v1/systemone
 # 用 --gpu 指定 CUDA 裝置編號、--port 指定監聽 port，例如：
 #   ./start_nvfp4.sh --gpu 1 --port 12372
-# 也可用環境變數覆寫（GPU、PORT、HOST、MODEL、MAX_MODEL_LEN、GPU_MEMORY_UTILIZATION），額外參數會直接傳給 vllm serve
+# 也可用環境變數覆寫（GPU、PORT、HOST、MODEL、MAX_MODEL_LEN、GPU_MEMORY_UTILIZATION、CLASSIFY_TIMEOUT），額外參數會直接傳給 vllm serve
 # 模型目錄由 quantize_nvfp4.py 產生，見 README.md
 set -euo pipefail
 cd "$(dirname "$0")"

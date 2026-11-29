@@ -46,6 +46,7 @@ CUDA_VISIBLE_DEVICES=1 uv run --no-sync python quantize_nvfp4.py \
 | `MODEL` | `/mnt/data/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4` | 模型目錄 |
 | `MAX_MODEL_LEN` | `30720` | 單一 sequence（state + 一題）的 token 上限，超過回 400，不截斷 |
 | `GPU_MEMORY_UTILIZATION` | `0.5` | vLLM 可用的 GPU 記憶體比例 |
+| `CLASSIFY_TIMEOUT` | `90` | middleware 等 `/classify` 的上限（秒），逾時回 504 並取消引擎中的 request；應短於 gateway 的 `request_timeout_ms` |
 | `VLLM_PROCESS_NAME_PREFIX` | `pplx-decider-flash` | `ps` 顯示的 process 名稱前綴 |
 
 額外參數原樣傳給 `vllm serve`。改跑 FP8（準確度較好、速度較慢，見下表）：
