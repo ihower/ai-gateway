@@ -20,7 +20,17 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// 啟動 gateway
-    Serve,
+    Serve {
+        /// 日誌檔目錄：與 stdout 相同的 JSON 日誌另寫一份到 `<dir>/ai-gateway.log.YYYY-MM-DD`（依 UTC 日期每日切檔）
+        #[arg(long, env = "AI_GATEWAY_LOG_DIR", default_value = "logs")]
+        log_dir: PathBuf,
+        /// 保留的日誌檔數量（天），超過時刪除最舊的
+        #[arg(long, env = "AI_GATEWAY_LOG_KEEP", default_value_t = 30)]
+        log_keep: usize,
+        /// 不寫日誌檔，只輸出到 stdout
+        #[arg(long)]
+        no_log_file: bool,
+    },
     /// 通知執行中的 gateway 重新載入設定
     Reload {
         #[arg(long)]
@@ -62,17 +72,47 @@ fn parse_service(s: &str) -> Result<ServiceKind, String> {
     ServiceKind::ALL.into_iter().find(|k| k.as_str() == s).ok_or_else(|| "expected one of: embedding, reranker, decision, chat".to_string())
 }
 
+/// stdout 與日誌檔輸出相同的 JSON 日誌，共用 `RUST_LOG` 過濾（預設 `info`）。
+fn init_logging(
+    log_dir: Option<&std::path::Path>,
+    keep: usize,
+) -> anyhow::Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let stdout = tracing_subscriber::fmt::layer().json();
+    let (file, guard) = match log_dir {
+        Some(dir) => {
+            let appender = tracing_appender::rolling::Builder::new()
+                .rotation(tracing_appender::rolling::Rotation::DAILY)
+                .filename_prefix("ai-gateway.log")
+                .max_log_files(keep.max(1))
+                .build(dir)?;
+            // lossy(false)：緩衝滿時等待寫入，而不是丟掉 access log
+            let (writer, guard) =
+                tracing_appender::non_blocking::NonBlockingBuilder::default().lossy(false).finish(appender);
+            (Some(tracing_subscriber::fmt::layer().json().with_ansi(false).with_writer(writer)), Some(guard))
+        }
+        None => (None, None),
+    };
+    tracing_subscriber::registry().with(filter).with(stdout).with(file).init();
+    Ok(guard)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Cmd::Serve => {
-            tracing_subscriber::fmt()
-                .json()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-                )
-                .init();
+        Cmd::Serve { log_dir, log_keep, no_log_file } => {
+            // guard 必須活到 process 結束，drop 時才會把緩衝中的日誌寫完
+            let _log_guard = match init_logging((!no_log_file).then_some(log_dir.as_path()), log_keep) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    eprintln!("ai-gateway: failed to open log directory {}: {e:#}", log_dir.display());
+                    return ExitCode::from(1);
+                }
+            };
             match server::serve(cli.config).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {

@@ -23,7 +23,7 @@ client ───▶ │ axum router ─▶ handler ─▶ splitter ─▶ Backen
 - Runtime：`tokio` + `axum`（server）+ `reqwest`（HTTP client，keep-alive 連線池）
 - 設定：`serde_yaml` 讀取 `config.yaml`
 - 後端池：`arc-swap` 保存目前的 `Arc<BackendPool>`，reload 時原子替換
-- 日誌：`tracing`，JSON 格式輸出到 stdout；每個 request 一行 access log（見 §9.1）
+- 日誌：`tracing`，JSON 格式輸出到 stdout，並寫一份相同內容到日誌檔（`--log-dir`，預設 `logs/`，每日切檔）；每個 request 一行 access log（見 §9.1）
 
 ---
 
@@ -132,7 +132,7 @@ services:
 
 | 指令 | 說明 |
 |------|------|
-| `ai-gateway serve [--config <path>]` | 啟動 gateway |
+| `ai-gateway serve [--config <path>] [--log-dir <dir>] [--log-keep <n>] [--no-log-file]` | 啟動 gateway；日誌除 stdout 外另寫到 `<dir>/ai-gateway.log.YYYY-MM-DD`（UTC 每日切檔，保留 `n` 個，預設 `logs`、30） |
 | `ai-gateway reload [--json]` | 通知執行中的 gateway 重新載入設定，等待完成後印出後端差異與被停用的後端（§7.1） |
 | `ai-gateway check [--config <path>]` | 只驗證設定檔並探測所有後端，印出結果，**不影響**執行中的 gateway；適合在 reload 前先檢查 |
 | `ai-gateway status [--json]` | 印出執行中 gateway 的設定版本與各後端狀態（見下方 `requests` 與 `items` 的差異） |
@@ -524,23 +524,25 @@ decision   (no change)
 
 ### 9.1 Access log
 
-每個 request（`/healthz`、`/readyz` 除外）在回應時寫一行 `INFO` 日誌，`target` 為 `access`、`message` 為 `request`，欄位：
+每個 request（`/healthz`、`/readyz` 除外）在回應 body 傳完（或 client 中斷連線）時寫一行 `INFO` 日誌，`target` 為 `access`、`message` 為 `request`，欄位：
 
 | 欄位 | 說明 |
 |------|------|
 | `request_id` | `x-request-id`（client 帶的或 gateway 產生的） |
 | `client` | client IP |
 | `method`、`path`、`status` | 回給 client 的狀態碼 |
-| `duration_ms` | gateway 收到 request 到送出回應 header 的時間；decision 以串流回傳，不含 body 傳輸 |
+| `duration_ms` | gateway 收到 request 到送出回應 header 的時間；decision / chat 以串流回傳，不含 body 傳輸 |
+| `total_ms` | gateway 收到 request 到回應 body 傳完的時間（chat SSE 串流時涵蓋整段生成） |
 | `items` | embedding 的 input 筆數、rerank 的 documents 筆數；decision 沒有此欄位 |
 | `chunks` | rerank 有 document 被切段時（§5.4），實際送出算分的段數；沒有切段則無此欄位 |
 | `backends` | 依序列出每次後端呼叫與結果，例如 `http://a:1 500, http://b:1 200`；結果為狀態碼或錯誤原因（`timeout`、`connect failed: ...`、`invalid response: ...`）。沒呼叫後端（例如 400、503）時為空字串 |
 | `fallback` | 是否呼叫過 fallback 後端 |
+| `usage` | 後端回應中的 `usage` 物件，原樣記錄成 JSON 字串（欄位依後端而定，例如 embedding / rerank 的 `prompt_tokens`、`total_tokens`，decision 的 `input_tokens`、`output_tokens`，chat 的 `prompt_tokens`、`completion_tokens`）。多次成功的後端呼叫（拆分、切段、decision as reranker）時把數值欄位加總。只計 2xx 回應；後端沒回 `usage`（例如 Cohere fallback、chat 串流但 client 沒帶 `stream_options.include_usage`）時無此欄位 |
 
 範例：
 
 ```json
-{"timestamp":"2026-01-01T00:00:00Z","level":"INFO","fields":{"message":"request","request_id":"f9fb90d9-...","client":"192.0.2.10","method":"POST","path":"/v1/embeddings","status":200,"duration_ms":1.02,"items":1,"backends":"http://127.0.0.1:12352 500, http://127.0.0.1:12351 500, http://127.0.0.1:12359 200","fallback":true},"target":"access"}
+{"timestamp":"2026-01-01T00:00:00Z","level":"INFO","fields":{"message":"request","request_id":"f9fb90d9-...","client":"192.0.2.10","method":"POST","path":"/v1/embeddings","status":200,"duration_ms":1.02,"items":1,"backends":"http://127.0.0.1:12352 500, http://127.0.0.1:12351 500, http://127.0.0.1:12359 200","fallback":true,"total_ms":1.05,"usage":"{\"prompt_tokens\":16,\"total_tokens\":16}"},"target":"access"}
 ```
 
 不想要 access log 時可設 `RUST_LOG=info,access=off`。

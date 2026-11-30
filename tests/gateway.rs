@@ -123,16 +123,24 @@ async fn mock_chat(State(m): State<Arc<Mock>>, axum::Json(req): axum::Json<Value
     if let Some(r) = m.failure(probe) {
         return r;
     }
+    let usage = json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7});
     if req["stream"] == true {
+        // OpenAI 格式：client 帶 stream_options.include_usage 才在最後多一個帶 usage 的 chunk
+        let usage_chunk = if req["stream_options"]["include_usage"] == true {
+            format!("data: {}\n\n", json!({"object": "chat.completion.chunk", "choices": [], "usage": usage}))
+        } else {
+            String::new()
+        };
         let body = format!(
-            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": "backend-"}}]}),
-            json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": m.id.to_string()}}]}),
+            "data: {}\n\ndata: {}\n\n{usage_chunk}data: [DONE]\n\n",
+            json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": "backend-"}}], "usage": null}),
+            json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": m.id.to_string()}}], "usage": null}),
         );
         return ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body).into_response();
     }
     axum::Json(json!({"object": "chat.completion", "model": "mock",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": m.id.to_string()}, "finish_reason": "stop"}]}))
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": m.id.to_string()}, "finish_reason": "stop"}],
+        "usage": usage}))
     .into_response()
 }
 
@@ -936,16 +944,71 @@ fn logs() -> &'static LogBuf {
     })
 }
 
-/// 並行的測試共用同一份 log，以 request id 篩選。
+/// 並行的測試共用同一份 log，以 request id 篩選。access log 在回應 body 傳完後才寫，稍等一下。
 fn access_line(request_id: &str) -> Value {
-    let text = String::from_utf8(logs().0.lock().unwrap().clone()).unwrap();
-    let lines: Vec<Value> = text
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|v| v["target"] == "access" && v["fields"]["request_id"] == request_id)
-        .collect();
+    let mut lines = Vec::new();
+    for _ in 0..100 {
+        let text = String::from_utf8(logs().0.lock().unwrap().clone()).unwrap();
+        lines = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["target"] == "access" && v["fields"]["request_id"] == request_id)
+            .collect();
+        if !lines.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(lines.len(), 1, "{request_id}: {lines:?}");
     lines[0]["fields"].clone()
+}
+
+/// access log 的 `usage`（JSON 字串）解析回物件。
+fn access_usage(request_id: &str) -> Value {
+    match &access_line(request_id)["usage"] {
+        Value::String(s) => serde_json::from_str(s).unwrap(),
+        other => other.clone(),
+    }
+}
+
+#[tokio::test]
+async fn access_log_records_backend_usage() {
+    let (u1, _m1) = spawn_mock(1).await;
+    let (u2, _m2) = spawn_mock(2).await;
+    let (gw, _) = start_gateway(|d| with_chat(config_yaml(d, &[&u1, &u2], &[&u1], &[&u1]), &[&u1])).await;
+    let send = |path: &str, id: &str, body: Value| {
+        let req = reqwest::Client::new().post(format!("{}{path}", gw.url)).header("x-request-id", id).json(&body);
+        async move { req.send().await.unwrap().text().await.unwrap() }
+    };
+
+    // 拆給兩台：各回 usage，加總後記錄
+    send("/v1/embeddings", "usage-emb", json!({"input": ["a", "b", "c"]})).await;
+    assert_eq!(access_usage("usage-emb"), json!({"prompt_tokens": 3, "total_tokens": 3}));
+
+    // decision 串流轉發：從 JSON body 取出 usage，欄位原樣保留
+    let q = json!({"state": "Document: abc", "questions": {"relevant": {"type": "noul", "instructions": "?"}}});
+    send("/v1/systemone", "usage-decision", q).await;
+    assert_eq!(access_usage("usage-decision"), json!({"input_tokens": 10}));
+
+    // 沒有 usage 的回應不記錄此欄位
+    send("/v1/systemone", "usage-none", json!({"state": "s", "questions": {}})).await;
+    assert!(access_line("usage-none").get("usage").is_none());
+
+    let chat = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    send("/v1/chat/completions", "usage-chat", chat.clone()).await;
+    assert_eq!(access_usage("usage-chat"), json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}));
+
+    // SSE：取最後一個非 null 的 usage；client 沒要 usage 時後端不回，也就不記錄
+    let mut stream = chat.clone();
+    stream["stream"] = json!(true);
+    send("/v1/chat/completions", "usage-sse-none", stream.clone()).await;
+    assert!(access_line("usage-sse-none").get("usage").is_none());
+    stream["stream_options"] = json!({"include_usage": true});
+    let text = send("/v1/chat/completions", "usage-sse", stream).await;
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    let f = access_line("usage-sse");
+    assert_eq!(access_usage("usage-sse"), json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}));
+    assert!(f["total_ms"].as_f64().unwrap() >= f["duration_ms"].as_f64().unwrap());
 }
 
 #[tokio::test]

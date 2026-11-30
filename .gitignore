@@ -5,3 +5,4 @@ implementation-notes.md
 .env
 /fallback-fastapi/.venv
 __pycache__/
+/logs

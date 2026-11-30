@@ -61,6 +61,18 @@ struct CallLogInner {
     chunks: Option<usize>,
     attempts: Vec<(String, String)>,
     fallback: bool,
+    usage: Option<serde_json::Value>,
+}
+
+/// access log 的摘要。
+pub struct CallSummary {
+    pub items: Option<usize>,
+    pub chunks: Option<usize>,
+    /// 「後端 結果」以逗號串接
+    pub backends: String,
+    pub fallback: bool,
+    /// 各次成功後端呼叫回應中的 `usage` 數值加總（欄位依後端而定），沒有則為 `None`
+    pub usage: Option<serde_json::Value>,
 }
 
 impl CallLog {
@@ -87,11 +99,22 @@ impl CallLog {
         }
     }
 
-    /// (筆數, 段數, 「後端 結果」以逗號串接, 是否用到 fallback)
-    pub fn summary(&self) -> (Option<usize>, Option<usize>, String, bool) {
+    /// 累加一次後端回應的 `usage`（物件才算；`null` 或其他型別忽略）。
+    pub fn add_usage(&self, usage: &serde_json::Value) {
+        if !usage.is_object() {
+            return;
+        }
+        let mut inner = self.0.lock().unwrap();
+        match inner.usage.as_mut() {
+            Some(total) => crate::api::sum_numbers(total, usage),
+            None => inner.usage = Some(usage.clone()),
+        }
+    }
+
+    pub fn summary(&self) -> CallSummary {
         let inner = self.0.lock().unwrap();
-        let attempts = inner.attempts.iter().map(|(url, outcome)| format!("{url} {outcome}")).collect::<Vec<_>>().join(", ");
-        (inner.items, inner.chunks, attempts, inner.fallback)
+        let backends = inner.attempts.iter().map(|(url, outcome)| format!("{url} {outcome}")).collect::<Vec<_>>().join(", ");
+        CallSummary { items: inner.items, chunks: inner.chunks, backends, fallback: inner.fallback, usage: inner.usage.clone() }
     }
 }
 
@@ -249,6 +272,11 @@ pub async fn call_once(svc: &ServicePool, idx: usize, path: &str, body: Bytes, f
         Err(e) if e.is_backend_failure() => backend.record_failure(&svc.tuning, &e.reason()),
         _ => backend.record_success(),
     }
+    if let Ok(buf) = &result
+        && let Some(usage) = response_usage(&buf.body)
+    {
+        fwd.log.add_usage(&usage);
+    }
     let outcome = match &result {
         Ok(buf) => buf.status.as_u16().to_string(),
         Err(CallError::Status { status, .. }) => status.as_u16().to_string(),
@@ -339,9 +367,14 @@ pub async fn forward_streaming(svc: &ServicePool, path: &str, body: Bytes, fwd: 
                     backend.record_success();
                 }
                 let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
+                let sse = content_type.as_ref().is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+                let mut scan = UsageScan::new(sse, status.is_success().then(|| fwd.log.clone()));
                 // guard 隨串流結束才釋放，in-flight 數涵蓋整個回應傳輸
                 let stream = resp.bytes_stream().map(move |chunk| {
                     let _ = &guard;
+                    if let Ok(bytes) = &chunk {
+                        scan.feed(bytes);
+                    }
                     chunk
                 });
                 let mut out = Response::new(Body::from_stream(stream));
@@ -368,9 +401,129 @@ pub async fn forward_streaming(svc: &ServicePool, path: &str, body: Bytes, fwd: 
     }
 }
 
+/// 從 JSON 回應 body 取出 `usage`。
+fn response_usage(body: &[u8]) -> Option<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    struct WithUsage {
+        usage: Option<serde_json::Value>,
+    }
+    serde_json::from_slice::<WithUsage>(body).ok()?.usage.filter(|u| u.is_object())
+}
+
+/// 串流轉發時順便找出回應的 `usage`，串流結束（或被丟棄）時記到 `CallLog`。
+/// JSON 回應累積整個 body（超過 `MAX_JSON` 就放棄）；SSE 逐行檢查 `data:`，取最後一個非 null 的 `usage`
+/// （OpenAI 格式要 client 帶 `stream_options.include_usage` 後端才會回）。
+struct UsageScan {
+    log: Option<CallLog>,
+    sse: bool,
+    buf: Vec<u8>,
+    overflow: bool,
+    usage: Option<serde_json::Value>,
+}
+
+impl UsageScan {
+    const MAX_JSON: usize = 1 << 20;
+    /// SSE 單行上限，避免沒有換行的異常回應無限累積
+    const MAX_LINE: usize = 1 << 20;
+
+    fn new(sse: bool, log: Option<CallLog>) -> Self {
+        UsageScan { log, sse, buf: Vec::new(), overflow: false, usage: None }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.log.is_none() || self.overflow {
+            return;
+        }
+        if !self.sse {
+            if self.buf.len() + bytes.len() > Self::MAX_JSON {
+                self.overflow = true;
+                self.buf = Vec::new();
+            } else {
+                self.buf.extend_from_slice(bytes);
+            }
+            return;
+        }
+        self.buf.extend_from_slice(bytes);
+        let mut start = 0;
+        while let Some(pos) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let line = &self.buf[start..start + pos];
+            start += pos + 1;
+            self.usage = Self::sse_line_usage(line).or(self.usage.take());
+        }
+        self.buf.drain(..start);
+        if self.buf.len() > Self::MAX_LINE {
+            self.buf.clear();
+        }
+    }
+
+    fn sse_line_usage(line: &[u8]) -> Option<serde_json::Value> {
+        let data = line.strip_prefix(b"data:")?;
+        // 大部分 chunk 沒有 usage，先用字串比對省下 JSON 解析
+        if !data.windows(7).any(|w| w == b"\"usage\"") {
+            return None;
+        }
+        response_usage(data.trim_ascii())
+    }
+}
+
+impl Drop for UsageScan {
+    fn drop(&mut self) {
+        let Some(log) = &self.log else { return };
+        let usage = if self.sse {
+            // 最後一行可能沒有換行
+            Self::sse_line_usage(self.buf.trim_ascii_end()).or(self.usage.take())
+        } else if !self.overflow {
+            response_usage(&self.buf)
+        } else {
+            None
+        };
+        if let Some(u) = usage {
+            log.add_usage(&u);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scans_usage_from_json_body() {
+        let log = CallLog::default();
+        let mut scan = UsageScan::new(false, Some(log.clone()));
+        scan.feed(br#"{"model":"m","answers":{},"usa"#);
+        scan.feed(br#"ge":{"input_tokens":69,"output_tokens":0,"sequences":1}}"#);
+        drop(scan);
+        assert_eq!(log.summary().usage, Some(json!({"input_tokens": 69, "output_tokens": 0, "sequences": 1})));
+    }
+
+    #[test]
+    fn scans_last_usage_from_sse() {
+        let log = CallLog::default();
+        let mut scan = UsageScan::new(true, Some(log.clone()));
+        scan.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\ndata: {\"choices\":[],\"us");
+        scan.feed(b"age\":{\"prompt_tokens\":22,\"completion_tokens\":3,\"total_tokens\":25}}\n\ndata: [DONE]\n\n");
+        drop(scan);
+        assert_eq!(log.summary().usage, Some(json!({"prompt_tokens": 22, "completion_tokens": 3, "total_tokens": 25})));
+    }
+
+    #[test]
+    fn sse_without_usage_records_nothing() {
+        let log = CallLog::default();
+        let mut scan = UsageScan::new(true, Some(log.clone()));
+        scan.feed(b"data: {\"choices\":[]}\n\ndata: [DONE]");
+        drop(scan);
+        assert_eq!(log.summary().usage, None);
+    }
+
+    #[test]
+    fn sums_usage_across_calls() {
+        let log = CallLog::default();
+        log.add_usage(&json!({"prompt_tokens": 3, "total_tokens": 3, "prompt_tokens_details": null}));
+        log.add_usage(&json!({"prompt_tokens": 4, "total_tokens": 4, "prompt_tokens_details": null}));
+        log.add_usage(&json!(null));
+        assert_eq!(log.summary().usage, Some(json!({"prompt_tokens": 7, "total_tokens": 7, "prompt_tokens_details": null})));
+    }
 
     #[test]
     fn counts_chars_of_string_values_only() {

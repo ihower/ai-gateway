@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use axum::Router;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -172,28 +176,96 @@ async fn access(mut req: Request, next: Next) -> Response {
     let log = CallLog::default();
     req.extensions_mut().insert(log.clone());
 
-    let mut resp = next.run(req).await;
+    let resp = next.run(req).await;
+    let header_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    if path != "/healthz" && path != "/readyz" {
-        let (items, chunks, backends, fallback) = log.summary();
-        // decision 以串流回傳，duration 是收到後端回應 header 的時間
+    let (mut parts, body) = resp.into_parts();
+    parts.headers.insert(REQUEST_ID, id.clone());
+    if path == "/healthz" || path == "/readyz" {
+        return Response::from_parts(parts, body);
+    }
+    let entry = AccessEntry {
+        request_id: id.to_str().unwrap_or("").to_string(),
+        client: client.unwrap_or_default(),
+        method: method.to_string(),
+        path,
+        status: parts.status.as_u16(),
+        duration_ms: header_ms,
+        started,
+        log,
+    };
+    Response::from_parts(parts, Body::new(LoggedBody { inner: body, entry: Some(entry) }))
+}
+
+/// access log 一行的內容；在回應 body 傳完（或 client 中斷）時寫出，串流回應的 `usage` 才拿得到。
+struct AccessEntry {
+    request_id: String,
+    client: String,
+    method: String,
+    path: String,
+    status: u16,
+    duration_ms: f64,
+    started: Instant,
+    log: CallLog,
+}
+
+impl AccessEntry {
+    fn emit(self) {
+        let s = self.log.summary();
+        let usage = s.usage.map(|u| u.to_string());
         tracing::info!(
             target: "access",
-            request_id = id.to_str().unwrap_or(""),
-            client = client.as_deref().unwrap_or(""),
-            method = %method,
-            path,
-            status = resp.status().as_u16(),
-            duration_ms = started.elapsed().as_secs_f64() * 1000.0,
-            items,
-            chunks,
-            backends,
-            fallback,
+            request_id = self.request_id,
+            client = self.client,
+            method = self.method,
+            path = self.path,
+            status = self.status,
+            duration_ms = self.duration_ms,
+            total_ms = self.started.elapsed().as_secs_f64() * 1000.0,
+            items = s.items,
+            chunks = s.chunks,
+            backends = s.backends,
+            fallback = s.fallback,
+            usage,
             "request"
         );
     }
-    resp.headers_mut().insert(REQUEST_ID, id);
-    resp
+}
+
+/// 包住回應 body，被丟棄時寫 access log。
+struct LoggedBody {
+    inner: Body,
+    entry: Option<AccessEntry>,
+}
+
+impl HttpBody for LoggedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for LoggedBody {
+    fn drop(&mut self) {
+        // 先丟棄內層 body，讓串流裡的 usage 掃描先記到 CallLog
+        drop(std::mem::replace(&mut self.inner, Body::empty()));
+        if let Some(entry) = self.entry.take() {
+            entry.emit();
+        }
+    }
 }
 
 async fn healthz(State(app): State<Arc<App>>) -> Response {
