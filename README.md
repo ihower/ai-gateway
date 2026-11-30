@@ -116,14 +116,24 @@ Gateway 啟動或 reload 時，fallback 必須已在執行，否則探測失敗�
 
 ## 日誌
 
-Gateway 以 JSON 格式輸出到 stdout，同時寫一份相同內容到 `logs/ai-gateway.log.YYYY-MM-DD`（依 UTC 日期每日切檔，預設保留 30 個檔，超過時刪除最舊的）。相對路徑以啟動時的工作目錄為基準。每個 request 會寫一行 access log（`"target":"access"`），包含狀態碼、耗時、呼叫過的後端與結果、是否用到 fallback，以及後端回報的 `usage`（token 數），欄位見 SPEC §9.1。
+Gateway 以 JSON 格式輸出全部日誌到 stdout，同時寫到 `logs/` 下的檔案（依 UTC 日期每日切檔，每種檔預設保留 30 個，超過時刪除最舊的；相對路徑以啟動時的工作目錄為基準）：
+
+| 檔案 | 內容 |
+|------|------|
+| `ai-gateway-embedding.log.YYYY-MM-DD` | `/v1/embeddings` 的 access log |
+| `ai-gateway-reranker.log.YYYY-MM-DD` | `/v2/rerank` 的 access log |
+| `ai-gateway-decision.log.YYYY-MM-DD` | `/v1/systemone`、`/decision/v2/rerank` 的 access log |
+| `ai-gateway-chat.log.YYYY-MM-DD` | `/v1/chat/completions` 的 access log |
+| `ai-gateway.log.YYYY-MM-DD` | 其餘日誌：啟動、reload、重試 / fallback 警告、錯誤，以及其他路徑（例如 404）的 access log |
+
+每個 request 會寫一行 access log（`"target":"access"`），包含狀態碼、耗時、呼叫過的後端與結果、是否用到 fallback，以及後端回報的 `usage`（token 數），欄位見 SPEC §9.1。
 
 ```bash
 ./ai-gateway serve | jq -c 'select(.target == "access") | .fields'   # 只看 access log
 RUST_LOG=info,access=off ./ai-gateway serve              # 關閉 access log（stdout 與檔案都會關）
 ./ai-gateway serve --log-dir /var/log/ai-gateway --log-keep 14   # 改目錄與保留數（或 AI_GATEWAY_LOG_DIR / AI_GATEWAY_LOG_KEEP）
 ./ai-gateway serve --no-log-file                         # 只輸出到 stdout
-tail -f logs/ai-gateway.log.$(date -u +%F) | jq -c 'select(.target == "access") | .fields'
+tail -f logs/ai-gateway-reranker.log.$(date -u +%F) | jq -c .fields
 ```
 
 ## 端點

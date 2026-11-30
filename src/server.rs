@@ -213,22 +213,48 @@ impl AccessEntry {
     fn emit(self) {
         let s = self.log.summary();
         let usage = s.usage.map(|u| u.to_string());
-        tracing::info!(
-            target: "access",
-            request_id = self.request_id,
-            client = self.client,
-            method = self.method,
-            path = self.path,
-            status = self.status,
-            duration_ms = self.duration_ms,
-            total_ms = self.started.elapsed().as_secs_f64() * 1000.0,
-            items = s.items,
-            chunks = s.chunks,
-            backends = s.backends,
-            fallback = s.fallback,
-            usage,
-            "request"
-        );
+        let total_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        // event name 帶 service，供日誌檔依 service 分檔（layer filter 只看得到 metadata，看不到欄位值）
+        macro_rules! access {
+            ($name:literal, $service:expr) => {
+                tracing::info!(
+                    name: $name,
+                    target: "access",
+                    request_id = self.request_id,
+                    client = self.client,
+                    method = self.method,
+                    path = self.path,
+                    service = $service,
+                    status = self.status,
+                    duration_ms = self.duration_ms,
+                    total_ms,
+                    items = s.items,
+                    chunks = s.chunks,
+                    backends = s.backends,
+                    fallback = s.fallback,
+                    usage,
+                    "request"
+                )
+            };
+        }
+        match service_of(&self.path) {
+            Some(ServiceKind::Embedding) => access!("access_embedding", "embedding"),
+            Some(ServiceKind::Reranker) => access!("access_reranker", "reranker"),
+            Some(ServiceKind::Decision) => access!("access_decision", "decision"),
+            Some(ServiceKind::Chat) => access!("access_chat", "chat"),
+            None => access!("access", None::<&str>),
+        }
+    }
+}
+
+/// 端點對應的 service（依實際使用的後端）；`/decision/v2/rerank` 由 decision 後端處理，歸 decision。
+pub fn service_of(path: &str) -> Option<ServiceKind> {
+    match path {
+        "/v1/embeddings" => Some(ServiceKind::Embedding),
+        "/v2/rerank" => Some(ServiceKind::Reranker),
+        "/v1/systemone" | "/decision/v2/rerank" => Some(ServiceKind::Decision),
+        "/v1/chat/completions" => Some(ServiceKind::Chat),
+        _ => None,
     }
 }
 

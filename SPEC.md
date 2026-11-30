@@ -23,7 +23,7 @@ client ───▶ │ axum router ─▶ handler ─▶ splitter ─▶ Backen
 - Runtime：`tokio` + `axum`（server）+ `reqwest`（HTTP client，keep-alive 連線池）
 - 設定：`serde_yaml` 讀取 `config.yaml`
 - 後端池：`arc-swap` 保存目前的 `Arc<BackendPool>`，reload 時原子替換
-- 日誌：`tracing`，JSON 格式輸出到 stdout，並寫一份相同內容到日誌檔（`--log-dir`，預設 `logs/`，每日切檔）；每個 request 一行 access log（見 §9.1）
+- 日誌：`tracing`，JSON 格式輸出到 stdout，並寫到日誌檔（`--log-dir`，預設 `logs/`，每日切檔；access log 依 service 分檔，見 §9.1）；每個 request 一行 access log（見 §9.1）
 
 ---
 
@@ -132,7 +132,7 @@ services:
 
 | 指令 | 說明 |
 |------|------|
-| `ai-gateway serve [--config <path>] [--log-dir <dir>] [--log-keep <n>] [--no-log-file]` | 啟動 gateway；日誌除 stdout 外另寫到 `<dir>/ai-gateway.log.YYYY-MM-DD`（UTC 每日切檔，保留 `n` 個，預設 `logs`、30） |
+| `ai-gateway serve [--config <path>] [--log-dir <dir>] [--log-keep <n>] [--no-log-file]` | 啟動 gateway；日誌除 stdout 外另寫到 `<dir>` 下的檔案（§9.1；UTC 每日切檔，每種檔保留 `n` 個，預設 `logs`、30） |
 | `ai-gateway reload [--json]` | 通知執行中的 gateway 重新載入設定，等待完成後印出後端差異與被停用的後端（§7.1） |
 | `ai-gateway check [--config <path>]` | 只驗證設定檔並探測所有後端，印出結果，**不影響**執行中的 gateway；適合在 reload 前先檢查 |
 | `ai-gateway status [--json]` | 印出執行中 gateway 的設定版本與各後端狀態（見下方 `requests` 與 `items` 的差異） |
@@ -531,6 +531,7 @@ decision   (no change)
 | `request_id` | `x-request-id`（client 帶的或 gateway 產生的） |
 | `client` | client IP |
 | `method`、`path`、`status` | 回給 client 的狀態碼 |
+| `service` | 端點所屬 service：`embedding`、`reranker`、`decision`（含 `/decision/v2/rerank`）、`chat`；其他路徑無此欄位 |
 | `duration_ms` | gateway 收到 request 到送出回應 header 的時間；decision / chat 以串流回傳，不含 body 傳輸 |
 | `total_ms` | gateway 收到 request 到回應 body 傳完的時間（chat SSE 串流時涵蓋整段生成） |
 | `items` | embedding 的 input 筆數、rerank 的 documents 筆數；decision 沒有此欄位 |
@@ -546,4 +547,6 @@ decision   (no change)
 ```
 
 不想要 access log 時可設 `RUST_LOG=info,access=off`。
+
+日誌檔（`--log-dir`，預設 `logs/`）依 service 分開：access log 寫到 `ai-gateway-<service>.log.YYYY-MM-DD`，沒有 `service` 的 access log 與其他日誌寫到 `ai-gateway.log.YYYY-MM-DD`。stdout 仍輸出全部日誌。
 

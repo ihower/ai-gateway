@@ -1036,6 +1036,7 @@ async fn access_log_records_each_request_with_backends() {
     assert_eq!(f["client"], "127.0.0.1");
     assert_eq!((f["method"].as_str(), f["path"].as_str(), f["status"].as_u64()), (Some("POST"), Some("/v1/embeddings"), Some(200)));
     assert_eq!(f["items"], 3);
+    assert_eq!(f["service"], "embedding");
     assert_eq!(f["fallback"], false);
     let backends = f["backends"].as_str().unwrap();
     assert!(backends.contains(&format!("{u1} 200")) && backends.contains(&format!("{u2} 200")), "{backends}");
@@ -1051,6 +1052,7 @@ async fn access_log_records_each_request_with_backends() {
     let f = access_line("log-decision");
     assert_eq!(f["status"], 500);
     assert_eq!(f["backends"], format!("{u1} 500"));
+    assert_eq!(f["service"], "decision");
     assert!(f.get("items").is_none());
 
     // 健康檢查不記錄

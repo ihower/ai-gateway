@@ -72,42 +72,17 @@ fn parse_service(s: &str) -> Result<ServiceKind, String> {
     ServiceKind::ALL.into_iter().find(|k| k.as_str() == s).ok_or_else(|| "expected one of: embedding, reranker, decision, chat".to_string())
 }
 
-/// stdout 與日誌檔輸出相同的 JSON 日誌，共用 `RUST_LOG` 過濾（預設 `info`）。
-fn init_logging(
-    log_dir: Option<&std::path::Path>,
-    keep: usize,
-) -> anyhow::Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
-    use tracing_subscriber::layer::SubscriberExt;
-    use tracing_subscriber::util::SubscriberInitExt;
-
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    let stdout = tracing_subscriber::fmt::layer().json();
-    let (file, guard) = match log_dir {
-        Some(dir) => {
-            let appender = tracing_appender::rolling::Builder::new()
-                .rotation(tracing_appender::rolling::Rotation::DAILY)
-                .filename_prefix("ai-gateway.log")
-                .max_log_files(keep.max(1))
-                .build(dir)?;
-            // lossy(false)：緩衝滿時等待寫入，而不是丟掉 access log
-            let (writer, guard) =
-                tracing_appender::non_blocking::NonBlockingBuilder::default().lossy(false).finish(appender);
-            (Some(tracing_subscriber::fmt::layer().json().with_ansi(false).with_writer(writer)), Some(guard))
-        }
-        None => (None, None),
-    };
-    tracing_subscriber::registry().with(filter).with(stdout).with(file).init();
-    Ok(guard)
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Cmd::Serve { log_dir, log_keep, no_log_file } => {
             // guard 必須活到 process 結束，drop 時才會把緩衝中的日誌寫完
-            let _log_guard = match init_logging((!no_log_file).then_some(log_dir.as_path()), log_keep) {
-                Ok(guard) => guard,
+            let _log_guards = match ai_gateway::logging::subscriber((!no_log_file).then_some(log_dir.as_path()), log_keep) {
+                Ok((subscriber, guards)) => {
+                    tracing::subscriber::set_global_default(subscriber).expect("set global tracing subscriber");
+                    guards
+                }
                 Err(e) => {
                     eprintln!("ai-gateway: failed to open log directory {}: {e:#}", log_dir.display());
                     return ExitCode::from(1);
