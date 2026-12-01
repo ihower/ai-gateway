@@ -7,8 +7,8 @@ checkpoint，只另存一份改了 format_version 的 decision_config.json（原
 decision_config.orig.json）。
 
 用法：
-  uv run python prepare_model.py --src /mnt/data/models/pplx/pplx-decider-flash-v1.3 \
-      --dest /mnt/data/models/pplx/pplx-decider-flash-v1.3-vllm-bf16
+  uv run python prepare_model.py --src ~/models/pplx/pplx-decider-flash-v1.3 \
+      --dest ~/models/pplx/pplx-decider-flash-v1.3-vllm-bf16
 """
 
 from __future__ import annotations

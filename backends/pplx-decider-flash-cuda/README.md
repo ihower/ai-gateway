@@ -21,11 +21,11 @@ client ──HTTP──▶ vLLM API server :12372
 ```bash
 uv sync --group quantize --group dev
 # 下載官方 BF16 checkpoint（約 9 GB）
-uvx --from huggingface_hub hf download perplexity-ai/pplx-decider-flash-v1.3 --local-dir /mnt/data/models/pplx/pplx-decider-flash-v1.3
+uvx --from huggingface_hub hf download perplexity-ai/pplx-decider-flash-v1.3 --local-dir ~/models/pplx/pplx-decider-flash-v1.3
 # 量化成 NVFP4（約 1 分鐘，GPU 峰值約 10 GiB）
 CUDA_VISIBLE_DEVICES=1 uv run --no-sync python quantize_nvfp4.py \
-    --src /mnt/data/models/pplx/pplx-decider-flash-v1.3 \
-    --dest /mnt/data/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4 --keep '*self_attn*'
+    --src ~/models/pplx/pplx-decider-flash-v1.3 \
+    --dest ~/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4 --keep '*self_attn*'
 ```
 
 量化設定：ModelOpt `NVFP4_DEFAULT_CFG`（W4A4，max 校準），8 層 full attention 的 q/k/v/o、GDN 的 `in_proj_a/b`、`conv1d`、vision tower 與 readout 保留 BF16。校準時 full attention 為 noncausal（與 serving 相同），校準資料為 `tests/fixtures/calibration-requests.json` 加上 `tests/synthetic.py` 的 calib split（133 個 sequences）。
@@ -43,7 +43,7 @@ CUDA_VISIBLE_DEVICES=1 uv run --no-sync python quantize_nvfp4.py \
 | `GPU` / `--gpu` | `1`（RTX 5080） | CUDA 裝置編號 |
 | `PORT` / `--port` | `12372` | 監聽 port |
 | `HOST` | `0.0.0.0` | 監聽位址 |
-| `MODEL` | `/mnt/data/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4` | 模型目錄 |
+| `MODEL` | `~/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4` | 模型目錄 |
 | `MAX_MODEL_LEN` | `30720` | 單一 sequence（state + 一題）的 token 上限，超過回 400，不截斷 |
 | `GPU_MEMORY_UTILIZATION` | `0.5` | vLLM 可用的 GPU 記憶體比例 |
 | `CLASSIFY_TIMEOUT` | `90` | middleware 等 `/classify` 的上限（秒），逾時回 504 並取消引擎中的 request；應短於 gateway 的 `request_timeout_ms` |
@@ -52,7 +52,7 @@ CUDA_VISIBLE_DEVICES=1 uv run --no-sync python quantize_nvfp4.py \
 額外參數原樣傳給 `vllm serve`。改跑 FP8（準確度較好、速度較慢，見下表）：
 
 ```bash
-MODEL=/mnt/data/models/pplx/pplx-decider-flash-v1.3-vllm-bf16 ./start_nvfp4.sh --quantization fp8
+MODEL=~/models/pplx/pplx-decider-flash-v1.3-vllm-bf16 ./start_nvfp4.sh --quantization fp8
 ```
 
 （BF16 目錄用 `uv run --no-sync python prepare_model.py --src <官方目錄> --dest <輸出目錄>` 建立，全部為 symlink。）

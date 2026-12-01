@@ -4,7 +4,7 @@ fixtures：tests/fixtures/reference.json，每筆含 request、官方 response �
 （來自 fxoz/pplx-decider-flash-v1.3-GGUF 的 validation/reference.json，官方 runtime FP32 CPU 產生）。
 
 用法：
-  CUDA_VISIBLE_DEVICES=1 uv run python tests/check_accuracy.py /mnt/data/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4
+  CUDA_VISIBLE_DEVICES=1 uv run python tests/check_accuracy.py ~/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4
 """
 
 from __future__ import annotations

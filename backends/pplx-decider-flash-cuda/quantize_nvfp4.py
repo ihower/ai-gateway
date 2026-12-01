@@ -10,8 +10,8 @@
 
 用法（需要 quantize dependency group：uv sync --group quantize）：
   CUDA_VISIBLE_DEVICES=1 uv run --group quantize python quantize_nvfp4.py \
-      --src /mnt/data/models/pplx/pplx-decider-flash-v1.3 \
-      --dest /mnt/data/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4 --keep '*self_attn*'
+      --src ~/models/pplx/pplx-decider-flash-v1.3 \
+      --dest ~/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4 --keep '*self_attn*'
 """
 
 from __future__ import annotations

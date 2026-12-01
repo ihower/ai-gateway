@@ -1,6 +1,6 @@
 """SystemOneMiddleware 的單元測試：用假的 vLLM app 取代 /classify，不需要 GPU。
 
-需要模型目錄（只讀 tokenizer 與設定）：PPLX_MODEL_DIR，預設 /mnt/data/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4
+需要模型目錄（只讀 tokenizer 與設定）：PPLX_MODEL_DIR，預設 ~/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4
   uv run --group dev pytest tests/test_middleware.py
 """
 
@@ -16,7 +16,7 @@ import httpx
 import orjson
 import pytest
 
-os.environ.setdefault("PPLX_MODEL_DIR", "/mnt/data/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4")
+os.environ.setdefault("PPLX_MODEL_DIR", os.path.expanduser("~/models/pplx/pplx-decider-flash-v1.3-vllm-nvfp4"))
 if not Path(os.environ["PPLX_MODEL_DIR"], "decision_config.json").exists():
     pytest.skip("找不到模型目錄", allow_module_level=True)
 
