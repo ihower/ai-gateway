@@ -9,7 +9,7 @@ set -euo pipefail
 IMAGE="${IMAGE:-ghcr.io/ggml-org/llama.cpp:server-rocm}"
 NAME="${NAME:-llama-rocm}"
 PORT="${PORT:-12373}"
-MODEL_DIR="${MODEL_DIR:-/mnt/data/models/vllm}"
+MODEL_DIR="${MODEL_DIR:-$HOME/models}"
 MODEL_FILE="${MODEL_FILE:-vllm-d3-nano-Q8_0.gguf}"
 CTX="${CTX:-32768}"
 RENDER_DEVICE="${RENDER_DEVICE:-/dev/dri/renderD129}"
