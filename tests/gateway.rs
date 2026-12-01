@@ -380,6 +380,31 @@ async fn chat_round_robins_and_streams() {
 }
 
 #[tokio::test]
+async fn healthcheck_per_service_ignores_fallback() {
+    let (u1, _m1) = spawn_mock(1).await;
+    let (fb, _mf) = spawn_mock(9).await;
+    let dead = dead_url().await;
+    // embedding 只有 fallback 活著、reranker 正常、chat 未設定
+    let (gw, _) = start_gateway(|d| with_fallback(config_yaml(d, &[&dead], &[&u1], &[&u1]), &fb)).await;
+    let get = |s: &str| reqwest::get(format!("{}/healthcheck/{s}", gw.url));
+
+    let resp = get("embedding").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "fallback does not count");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body, json!({"status": "unavailable", "service": "embedding", "healthy": 0, "total": 1}));
+    // 對照：/readyz 把 fallback 算成可用
+    assert_eq!(reqwest::get(format!("{}/readyz", gw.url)).await.unwrap().status(), StatusCode::OK);
+
+    let resp = get("reranker").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body, json!({"status": "ok", "service": "reranker", "healthy": 1, "total": 1}));
+
+    assert_eq!(get("chat").await.unwrap().status(), StatusCode::NOT_FOUND, "not configured");
+    assert_eq!(get("nope").await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn chat_is_404_when_not_configured_and_ignored_by_readyz() {
     let (u1, _) = spawn_mock(1).await;
     let (gw, report) = start_gateway(|d| config_yaml(d, &[&u1], &[&u1], &[&u1])).await;

@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, watch};
 
-use crate::backend::Pool;
+use crate::backend::{BackendState, Pool};
 use crate::config::{self, ServerConfig, ServiceKind};
 use crate::probe::{LoadReport, build_pool};
 use crate::upstream::{CallLog, REQUEST_ID};
@@ -153,6 +153,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/decision/v2/rerank", post(api::decision_rerank::handle))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/healthcheck/{service}", get(healthcheck))
         .layer(middleware::from_fn(access))
         .layer(DefaultBodyLimit::max(app.boot_server.max_body_bytes))
         .with_state(app)
@@ -181,7 +182,7 @@ async fn access(mut req: Request, next: Next) -> Response {
 
     let (mut parts, body) = resp.into_parts();
     parts.headers.insert(REQUEST_ID, id.clone());
-    if path == "/healthz" || path == "/readyz" {
+    if path == "/healthz" || path == "/readyz" || path.starts_with("/healthcheck/") {
         return Response::from_parts(parts, body);
     }
     let entry = AccessEntry {
@@ -312,6 +313,24 @@ async fn readyz(State(app): State<Arc<App>>) -> Response {
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"status": "not_ready", "unavailable": unavailable}))).into_response()
     }
+}
+
+/// 單一 service 的健康檢查：至少一個一般後端（不含 fallback）為 `enabled` 才回 `200`。
+/// 未知或未設定的 service 回 `404`；draining 時回 `503`。
+async fn healthcheck(State(app): State<Arc<App>>, Path(service): Path<String>) -> Response {
+    let pool = app.pool.load();
+    let Some(kind) = pool.configured().find(|k| k.as_str() == service) else {
+        return (StatusCode::NOT_FOUND, axum::Json(json!({"status": "unknown_service", "service": service}))).into_response();
+    };
+    if app.draining.load(Ordering::Relaxed) {
+        return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"status": "draining", "service": service}))).into_response();
+    }
+    let regular: Vec<_> = pool.service(kind).backends.iter().filter(|b| !b.fallback).collect();
+    let healthy = regular.iter().filter(|b| b.state() == BackendState::Enabled).count();
+    let ok = healthy > 0;
+    let status = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let body = json!({"status": if ok { "ok" } else { "unavailable" }, "service": service, "healthy": healthy, "total": regular.len()});
+    (status, axum::Json(body)).into_response()
 }
 
 /// 設定 `SO_REUSEPORT`，升級 binary 時新舊 process 可同時監聽同一個埠。

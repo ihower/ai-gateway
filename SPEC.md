@@ -116,6 +116,7 @@ services:
 | POST | `/v1/chat/completions` | OpenAI 格式 chat completions（選填，見 §6.5） |
 | GET  | `/healthz` | Liveness，永遠回 `200 {"status":"ok"}`（draining 時回 `503`） |
 | GET  | `/readyz` | Readiness，每個**有設定的** service 至少有一個啟用中的健康後端才回 `200`（未設定的 chat 不計） |
+| GET  | `/healthcheck/{service}` | 單一 service 的健康檢查（`embedding` / `reranker` / `decision` / `chat`）：至少一個**一般後端**（不含 fallback）為 `enabled` 才回 `200 {"status":"ok","service":…,"healthy":N,"total":M}`，否則 `503`（`status: "unavailable"`）；未知或未設定的 service 回 `404`；draining 時回 `503` |
 
 ### 3.2 管理端點（`server.admin_listen`，僅 localhost）
 

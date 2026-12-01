@@ -145,6 +145,7 @@ tail -f logs/ai-gateway-reranker.log.$(date -u +%F) | jq -c .fields
 | POST | `/v1/systemone` | Decision（Jev / SystemOne 格式） |
 | POST | `/v1/chat/completions` | OpenAI 格式 chat completions（選填，需設定 `services.chat`） |
 | GET | `/healthz`、`/readyz` | 健康檢查 |
+| GET | `/healthcheck/{service}` | 單一 service 健康檢查，任一一般後端（不含 fallback）可用即 `200` |
 | GET | `/admin/backends`、`/admin/config`、`/metrics` | 管理埠（唯讀） |
 
 ## 部署
