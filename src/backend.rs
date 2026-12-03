@@ -328,9 +328,19 @@ impl ServicePool {
         if k == 0 {
             return chosen;
         }
+        // 排程只能包含可選的後端：若沿用全體排程再跳過不可用者，被跳過的輪次會全落到
+        // 排程上的下一台，比例就偏了（例如 1:1:1 停掉第一台會變成 2:1 而非 1:1）。
+        let subset;
+        let schedule: &[usize] = if eligible.len() == self.primary_count() {
+            &self.schedule
+        } else {
+            let weights: Vec<u32> = eligible.iter().map(|i| self.backends[*i].weight).collect();
+            subset = smooth_wrr_schedule(&weights).into_iter().map(|j| eligible[j]).collect::<Vec<_>>();
+            &subset
+        };
         let start = self.rr.fetch_add(1, Ordering::Relaxed);
-        for step in 0..self.schedule.len() {
-            let idx = self.schedule[(start + step) % self.schedule.len()];
+        for step in 0..schedule.len() {
+            let idx = schedule[(start + step) % schedule.len()];
             if eligible.contains(&idx) && !chosen.contains(&idx) {
                 chosen.push(idx);
                 if chosen.len() == k {
@@ -341,13 +351,22 @@ impl ServicePool {
         chosen
     }
 
+    /// 一般後端（非 fallback）數量；一般後端排在前面，索引為 `0..primary_count`。
+    fn primary_count(&self) -> usize {
+        self.backends.iter().filter(|b| !b.fallback).count()
+    }
+
     pub fn has_usable(&self) -> bool {
         self.backends.iter().any(|b| b.state() == BackendState::Enabled)
     }
 }
 
 /// nginx 的平滑加權輪流：權重 {a:3, b:1} 產生 a a b a 而非 a a a b。
+/// 權重先除以最大公因數，排程長度不受權重絕對值影響（50:50 與 1:1 相同）。
 pub fn smooth_wrr_schedule(weights: &[u32]) -> Vec<usize> {
+    let g = weights.iter().fold(0u32, |a, &b| gcd(a, b)).max(1);
+    let weights: Vec<u32> = weights.iter().map(|w| w / g).collect();
+    let weights = &weights[..];
     let total: i64 = weights.iter().map(|w| *w as i64).sum();
     let mut current = vec![0i64; weights.len()];
     let mut schedule = Vec::with_capacity(total as usize);
@@ -360,6 +379,10 @@ pub fn smooth_wrr_schedule(weights: &[u32]) -> Vec<usize> {
         schedule.push(best);
     }
     schedule
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// 依權重把 `n` 筆切成連續區段的筆數（最大餘數法），各份差距最小。
@@ -554,6 +577,23 @@ mod tests {
         // 平滑分佈：任意連續 20 次的比例也接近 9:11，不會先連續打同一台
         let first20 = smooth_wrr_schedule(&[45, 55])[..20].iter().filter(|i| **i == 0).count();
         assert!((8..=10).contains(&first20), "{first20}");
+    }
+
+    #[test]
+    fn pick_keeps_ratio_when_a_backend_is_disabled() {
+        let p = pool(&[50, 50, 50], &[0]);
+        let mut counts = [0; 3];
+        for _ in 0..100 {
+            counts[p.pick(1, &[])[0]] += 1;
+        }
+        assert_eq!(counts, [0, 50, 50]);
+
+        let p = pool(&[1, 2, 3], &[1]);
+        let mut counts = [0; 3];
+        for _ in 0..40 {
+            counts[p.pick(1, &[])[0]] += 1;
+        }
+        assert_eq!(counts, [10, 0, 30]);
     }
 
     #[test]
