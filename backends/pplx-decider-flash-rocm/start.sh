@@ -2,7 +2,7 @@
 # 以 Docker（vLLM ROCm 映像）在 AMD RX 9070 XT（gfx1201）上啟動 pplx-decider-flash-v1.3，
 # 提供 SystemOne 格式的 POST /v1/systemone（middleware 與 ../pplx-decider-flash-cuda 共用）
 # 用 --port 指定對外 port，例如：
-#   ./start.sh --port 12373
+#   ./start.sh --port 12374
 # 也可用環境變數覆寫（IMAGE、NAME、PORT、MODEL、QUANTIZATION、QUANT_CONFIG、MAX_MODEL_LEN、
 # GPU_MEMORY_UTILIZATION、KV_CACHE_MEMORY、MAX_CUDAGRAPH_TOKENS、CUDAGRAPH_MODE、RENDER_DEVICE、CARD_DEVICE、CODE_DIR、CACHE_DIR），額外參數會直接傳給 vllm serve
 #
@@ -13,7 +13,7 @@ cd "$(dirname "$0")"
 
 IMAGE="${IMAGE:-vllm/vllm-openai-rocm:v0.34.0}"
 NAME="${NAME:-vllm-rocm-pplx}"
-PORT="${PORT:-12373}"
+PORT="${PORT:-12374}"
 MODEL_ROOT="${MODEL_ROOT:-$HOME/models/pplx}"
 MODEL="${MODEL:-$MODEL_ROOT/pplx-decider-flash-v1.3-vllm-bf16}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-pplx-decider-flash-v1.3}"
