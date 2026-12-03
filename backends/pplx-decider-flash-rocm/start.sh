@@ -4,7 +4,7 @@
 # 用 --port 指定對外 port，例如：
 #   ./start.sh --port 12374
 # 也可用環境變數覆寫（IMAGE、NAME、PORT、MODEL、QUANTIZATION、QUANT_CONFIG、MAX_MODEL_LEN、
-# GPU_MEMORY_UTILIZATION、KV_CACHE_MEMORY、MAX_CUDAGRAPH_TOKENS、CUDAGRAPH_MODE、RENDER_DEVICE、CARD_DEVICE、CODE_DIR、CACHE_DIR），額外參數會直接傳給 vllm serve
+# GPU_MEMORY_UTILIZATION、KV_CACHE_MEMORY、MAX_CUDAGRAPH_TOKENS、CUDAGRAPH_MODE、GPU_PCI、RENDER_DEVICE、CARD_DEVICE、CODE_DIR、CACHE_DIR），額外參數會直接傳給 vllm serve
 #
 # 預設用 BF16 目錄 + vLLM 線上 FP8 量化（--quantization fp8_per_tensor）；改跑 BF16：
 #   QUANTIZATION=none ./start.sh
@@ -34,8 +34,11 @@ MAX_CUDAGRAPH_TOKENS="${MAX_CUDAGRAPH_TOKENS:-256}"
 # CUDA graph 模式：PIECEWISE（vLLM 對 pooling 的預設）或 NONE（只保留 torch.compile）
 # 預設 NONE：在 gfx1201 + vLLM 0.34 上，PIECEWISE 會讓輸入隨機輸出 NaN（30 次約 16 次）；NONE 與 --enforce-eager 都不會
 CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-NONE}"
-RENDER_DEVICE="${RENDER_DEVICE:-/dev/dri/renderD129}"
-CARD_DEVICE="${CARD_DEVICE:-/dev/dri/card2}"
+# 以 PCI 位址找 GPU：/dev/dri/renderD* 與 card* 的編號重開機後可能改變（例如變成 Strix Halo 內顯），PCI 位址不會。
+# readlink -f 解析成實際的 /dev/dri/renderD* 路徑，容器內才是 ROCm 認得的名稱
+GPU_PCI="${GPU_PCI:-0000:05:00.0}"   # AMD RX 9070 XT（gfx1201），用 `ls -l /dev/dri/by-path` 查
+RENDER_DEVICE="${RENDER_DEVICE:-$(readlink -f "/dev/dri/by-path/pci-$GPU_PCI-render" || true)}"
+CARD_DEVICE="${CARD_DEVICE:-$(readlink -f "/dev/dri/by-path/pci-$GPU_PCI-card" || true)}"
 # middleware、decider_codec、pplx_decider 直接沿用 CUDA 版的程式碼
 CODE_DIR="${CODE_DIR:-$(cd ../pplx-decider-flash-cuda && pwd)}"
 # torch.compile / Triton / vLLM 的快取，放在主機上讓第二次啟動變快
@@ -74,6 +77,13 @@ QUANT_ARGS=()
 if [[ "$QUANTIZATION" != "none" ]]; then
   QUANT_ARGS=(--quantization "$QUANTIZATION" --quantization-config "$QUANT_CONFIG")
 fi
+
+for dev in "$RENDER_DEVICE" "$CARD_DEVICE"; do
+  if [[ ! -c "$dev" ]]; then
+    echo "找不到 GPU 裝置：'$dev'（GPU_PCI=$GPU_PCI；用 ls -l /dev/dri/by-path 確認 PCI 位址）" >&2
+    exit 1
+  fi
+done
 
 # 模型目錄以相同路徑掛進容器：BF16 目錄內是指向 $MODEL_ROOT 的 symlink
 # --runner pooling：vLLM 內建 D3ForSequenceClassification（Qwen3.5 backbone + readout，noncausal full attention）
