@@ -77,11 +77,18 @@ services:
       - url: "http://127.0.0.1:12372"
         weight: 1
 
-  chat:                              # 選填；不設定則 /v1/chat/completions 回 404（見 §6.5）
-    probe_model: null                # vLLM 等要求 model 的後端請填
-    request_timeout_ms: 300000       # 含串流傳輸的整段時間
-    backends:
-      - url: "http://127.0.0.1:12381"
+  chat:                              # 選填；依 request 的 model 分組（見 §6.5）。不設定則 /v1/chat/completions 一律回 404
+    request_timeout_ms: 300000       # 各組的預設值（可寫 defaults 的任一欄位），組內可覆寫；含串流傳輸的整段時間
+    groups:
+      vision:                        # 組名：a-z、0-9、-、_；後端池名稱為 chat/vision
+        models: ["my-vision-model"]  # 必填；model 完全相同才分到這組，不可與其他組重複；探測時用第一個
+        backends:
+          - url: "http://127.0.0.1:12381"
+      translate:
+        models: ["my-translate-model"]
+        request_timeout_ms: 600000
+        backends:
+          - url: "http://127.0.0.1:12382"
 
   decision_reranker:                 # 選填；不設定則 /decision/v2/rerank 回 404（見 §6.4）
     state_template: "Query: {query}\n\nDocument: {document}"
@@ -98,7 +105,7 @@ services:
 - 每個 backend 與 fallback 可選填 `name`，只用於顯示：`ai-gateway status` 顯示為 `name (url)`，`/admin/backends` 與 `status --json` 多一個 `name` 欄位；未填時等於 url。前後空白會去除，不可為空字串，同一 service 內不可重複。統計仍以 url 識別，改 name 後 reload 不會讓計數歸零。
 - decision 與 chat 的 backend 與 fallback 可選填 `max_input_chars`：此後端可接受的輸入字元數上限（用於 context window 較小的後端），見 §8.1。embedding / reranker 不支援（設定會拒絕啟動），它們由 gateway 拆分並另有 chunking。
 - 每個 service 可覆寫 `defaults` 的任一欄位（例如 reranker 的 `request_timeout_ms` 較長）。
-- 啟動時驗證：URL 格式正確且為 `http://`（未編入 TLS，不支援 `https://` 後端）、每個 service 至少一個 backend（`chat` 可整段省略，但有寫就必須有 backend）；驗證失敗則拒絕啟動（reload 時則保留舊設定，見 §7）。
+- 啟動時驗證：URL 格式正確且為 `http://`（未編入 TLS，不支援 `https://` 後端）、每個 service 至少一個 backend（`chat` 可整段省略，但有寫就必須至少一組，每組至少一個 model 與一個 backend；chat 群組不接受 `probe_model`，固定以 `models` 的第一個探測）；驗證失敗則拒絕啟動（reload 時則保留舊設定，見 §7）。
 - 「後端連不上」**不算**設定錯誤：該後端會被停用（`disabled`），不影響啟動或 reload（見 §8.2）。
 
 ---
@@ -113,10 +120,10 @@ services:
 | POST | `/v2/rerank` | Cohere v2 格式 rerank |
 | POST | `/v1/systemone` | Decision API（Jev / SystemOne 格式，見 §6） |
 | POST | `/decision/v2/rerank` | Cohere v2 格式 rerank，以 decision 模型逐筆判斷（見 §6.4） |
-| POST | `/v1/chat/completions` | OpenAI 格式 chat completions（選填，見 §6.5） |
+| POST | `/v1/chat/completions` | OpenAI 格式 chat completions，依 `model` 分組（選填，見 §6.5） |
 | GET  | `/healthz` | Liveness，永遠回 `200 {"status":"ok"}`（draining 時回 `503`） |
-| GET  | `/readyz` | Readiness，每個**有設定的** service 至少有一個啟用中的健康後端才回 `200`（未設定的 chat 不計） |
-| GET  | `/healthcheck/{service}` | 單一 service 的健康檢查（`embedding` / `reranker` / `decision` / `chat`）：至少一個**一般後端**（不含 fallback）為 `enabled` 才回 `200 {"status":"ok","service":…,"healthy":N,"total":M}`，否則 `503`（`status: "unavailable"`）；未知或未設定的 service 回 `404`；draining 時回 `503` |
+| GET  | `/readyz` | Readiness，每個**有設定的** service 至少有一個啟用中的健康後端才回 `200`（chat 每個群組各算一個 service） |
+| GET  | `/healthcheck/{service}` | 單一 service 的健康檢查（`embedding` / `reranker` / `decision` / `chat/<組名>`）：至少一個**一般後端**（不含 fallback）為 `enabled` 才回 `200 {"status":"ok","service":…,"healthy":N,"total":M}`，否則 `503`（`status: "unavailable"`）。`chat` 檢查所有群組，**每一組**都正常才回 `200`，另附 `groups: {<組名>: {healthy, total}}`。未知或未設定的 service 回 `404`；draining 時回 `503` |
 
 ### 3.2 管理端點（`server.admin_listen`，僅 localhost）
 
@@ -144,7 +151,7 @@ services:
 
 - `requests` 是對該後端的呼叫次數（含失敗與重試）；拆分時每個被分到的後端各 +1，與分到幾筆無關。`items` 是該後端**成功**處理的筆數：embedding 為 `input` 數、rerank 為 document 數（有切段時為段數；整包改送 fallback 時為原始 document 數），依權重拆分時看 `items` 才能反映各後端實際分到的量。decision 與 chat 沒有筆數概念，不顯示 `items`。
 - `status`（含 `--json` 與 `/admin/backends`）為每個後端顯示編號 `#N`：從 1 起的流水號，順序同 `status` 輸出（service 依名稱排序，其內依設定順序，fallback 在最後）。設定變動後 reload，編號可能改變。
-- `disable` 可用編號，或以後端的 `name` / url 比對；以 name / url 指定且未給 `--service` 時套用到所有符合的 service（例如三個 service 共用的 fallback），找不到符合者回 exit `1`。手動停用只持續到下次 `reload`（或重啟）：reload 會重新探測所有後端，探測通過即恢復；也可用 `enable` 立即恢復。停用後該 service 已無可用後端時會印出警告（request 會得到 503），但仍會執行。手動停用的 fallback 也不會被使用。
+- `disable` 可用編號，或以後端的 `name` / url 比對；以 name / url 指定且未給 `--service` 時套用到所有符合的 service（例如三個 service 共用的 fallback）；`--service` 可為 `chat/<組名>`，`chat` 代表所有 chat 群組，找不到符合者回 exit `1`。手動停用只持續到下次 `reload`（或重啟）：reload 會重新探測所有後端，探測通過即恢復；也可用 `enable` 立即恢復。停用後該 service 已無可用後端時會印出警告（request 會得到 503），但仍會執行。手動停用的 fallback 也不會被使用。
 - `enable` 的指定方式同 `disable`。用途是後端其實活著、只是 reload 探測當下排隊過久沒回應而被誤判 `disabled` 的情況（§8.2）；強制啟用不會重新探測，由操作者負責判斷。下次 `reload`（或重啟）重新探測，仍失敗則再次停用。
 - `reload` / `status` / `reset` / `shutdown` / `disable` / `enable` 透過 `server.control_socket` 與 gateway 溝通，不經過網路埠。
 - 未指定 `--config` 時，這些指令讀取 `--config` / `AI_GATEWAY_CONFIG` / `./config.yaml` 中的 `control_socket` 來找到 gateway。
@@ -345,13 +352,17 @@ Jev（TypeSafe，`https://api.typesafe.ai/v1/systemone`）與 Clef 使用相同�
 
 ### 6.5 Chat Completions — `POST /v1/chat/completions`
 
-OpenAI 格式的 chat completions，可接 llama.cpp、vLLM 等 OpenAI 相容後端。設定為 `services.chat`（§2），**選填**：未設定時回 `404 {"error": {"message": "chat service is not configured", ...}}`，`/readyz`、`status`、reload 輸出都不列出 chat。
+OpenAI 格式的 chat completions，可接 llama.cpp、vLLM 等 OpenAI 相容後端。設定為 `services.chat.groups`（§2），**選填**。
 
-- 分流、重試、fallback 與 decision（§6.3、§8.3、§8.6）相同：整個 request 以加權輪流送到單一後端，**不解析也不驗證** body，status code、`Content-Type` 與 body 以串流原樣轉發，因此 `stream: true` 的 SSE 會逐段傳給 client。
-- 只在連線建立失敗時改送其他後端；後端回 5xx 原樣回傳（生成不保證冪等，串流也可能已開始）。
+- **依 `model` 分組**：gateway 只讀出 request 的 `model` 欄位（其餘欄位不建立物件，base64 圖片也只是掃過），找到 `models` 含此名稱的群組，送到該組的後端池。每組有自己的後端、權重、健康狀態、統計與 tuning。
+  - 沒有 `model`、不是字串、空字串或 body 不是 JSON → `400`（`invalid_request_error` / `bad_request`）
+  - 沒有群組接受此 model（含未設定 chat）→ `404 {"error": {"message": "model \"x\" is not configured", "type": "invalid_request_error", "code": "model_not_found"}}`
+- `model` 原樣轉送，gateway 不改寫，後端必須認得這個名稱；所以探測也用 `models` 的第一個。
+- 分流、重試、fallback 與 decision（§6.3、§8.3、§8.6）相同：整個 request 以加權輪流送到該組的單一後端，status code、`Content-Type` 與 body 以串流原樣轉發，因此 `stream: true` 的 SSE 會逐段傳給 client。
+- 只在連線建立失敗時改送同組的其他後端；後端回 5xx 原樣回傳（生成不保證冪等，串流也可能已開始）。
 - `request_timeout_ms` 涵蓋到回應 body 傳完為止，長輸出或串流請設得夠長；逾時會在串流中途中斷連線。
 - Gateway 自身錯誤（503、502、504）為 OpenAI 錯誤格式（§8.5）。
-- 所有 chat 後端應提供同一個模型（或可互換的模型）；`model` 欄位原樣轉送，gateway 不依 model 選後端。
+- 每組在 `status`、`/admin/backends`、metrics 的 `service` 標籤、reload 報告中名稱為 `chat/<組名>`。
 
 ---
 
@@ -462,7 +473,7 @@ decision   (no change)
 | decision | `POST /v1/systemone` `{"state": "ping", "questions": {"probe": {"type": "noul", "instructions": "Is this a test?"}}}` |
 | chat | `POST /v1/chat/completions` `{"messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}` |
 
-- 若該 service 設定了 `probe_model`，請求中加上 `"model": <probe_model>`
+- 若該 service 設定了 `probe_model`，請求中加上 `"model": <probe_model>`；chat 群組固定帶 `models` 的第一個
 - 在 `probe.timeout_ms` 內回 `2xx`，且回應是可解析的 JSON（embedding 含 `data`、reranker 含 `results`、decision 含 `answers`、chat 含 `choices`）→ 通過
 - 其餘情況（連不上、逾時、非 `2xx`、回應格式不符）→ 標記為 `disabled`，記錄 `WARN` 日誌與原因（例如 `connect refused`、`timeout`、`HTTP 503`、`invalid response`）
 - 這樣可以抓到「port 開著但模型還沒載入好」或「這個 port 跑的不是這種服務」的情況
@@ -533,6 +544,7 @@ decision   (no change)
 | `client` | client IP |
 | `method`、`path`、`status` | 回給 client 的狀態碼 |
 | `service` | 端點所屬 service：`embedding`、`reranker`、`decision`（含 `/decision/v2/rerank`）、`chat`；其他路徑無此欄位 |
+| `group` | chat 的群組名稱；`model` 找不到群組（400、404）時無此欄位 |
 | `duration_ms` | gateway 收到 request 到送出回應 header 的時間；decision / chat 以串流回傳，不含 body 傳輸 |
 | `total_ms` | gateway 收到 request 到回應 body 傳完的時間（chat SSE 串流時涵蓋整段生成） |
 | `items` | embedding 的 input 筆數、rerank 的 documents 筆數；decision 沒有此欄位 |
@@ -549,5 +561,5 @@ decision   (no change)
 
 不想要 access log 時可設 `RUST_LOG=info,access=off`。
 
-日誌檔（`--log-dir`，預設 `logs/`）依 service 分開：access log 寫到 `ai-gateway-<service>.log.YYYY-MM-DD`，沒有 `service` 的 access log 與其他日誌寫到 `ai-gateway.log.YYYY-MM-DD`。stdout 仍輸出全部日誌。
+日誌檔（`--log-dir`，預設 `logs/`）依 service 分開：access log 寫到 `ai-gateway-<service>.log.YYYY-MM-DD`，chat 每個群組寫到 `ai-gateway-chat-<組名>.log.YYYY-MM-DD`（第一次有 request 時才建立，reload 新增的群組也適用），沒有 `service` 或沒有 `group` 的 access log 與其他日誌寫到 `ai-gateway.log.YYYY-MM-DD`。stdout 仍輸出全部日誌。
 

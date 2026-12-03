@@ -90,62 +90,64 @@ pub async fn build_pool(config: Config, version: u64, prev: Option<&Pool>) -> (P
         .expect("reqwest client");
     let prev_stats = prev.map(|p| p.stats_by_url()).unwrap_or_default();
 
-    let probes = ServiceKind::ALL.iter().flat_map(|kind| {
-        let svc = config.service(*kind);
+    let services = config.services();
+    let probes = services.iter().flat_map(|(name, kind, svc)| {
         let client = &probe_client;
         svc.urls().map(move |url| async move {
             let result = probe_backend(client, *kind, url, svc.probe_model.as_deref()).await;
-            (*kind, url.to_string(), result.err())
+            (name.as_str(), url.to_string(), result.err())
         })
     });
     let results = futures::future::join_all(probes).await;
 
     let mut disabled = Vec::new();
     let mut changes = BTreeMap::new();
-    let mut services = Vec::new();
-    for kind in ServiceKind::ALL {
-        let svc = config.service(kind);
+    let mut pools = Vec::new();
+    for (name, kind, svc) in &services {
         let mut make = |url: &str, weight: u32| {
-            let failure = results.iter().find(|(k, u, _)| *k == kind && u == url).and_then(|(_, _, e)| e.clone());
+            let failure = results.iter().find(|(n, u, _)| n == name && u == url).and_then(|(_, _, e)| e.clone());
             if let Some(reason) = &failure {
-                tracing::warn!(service = %kind, backend = %url, reason, "backend disabled: probe failed");
-                disabled.push(DisabledBackend { service: kind.to_string(), url: url.to_string(), reason: reason.clone() });
+                tracing::warn!(service = %name, backend = %url, reason, "backend disabled: probe failed");
+                disabled.push(DisabledBackend { service: name.clone(), url: url.to_string(), reason: reason.clone() });
             }
-            let stats = prev_stats.get(&(kind, url.to_string())).cloned().unwrap_or_default();
-            Backend::new(kind, url.to_string(), weight, failure, stats)
+            let stats = prev_stats.get(&(name.clone(), url.to_string())).cloned().unwrap_or_default();
+            Backend::new(name, url.to_string(), weight, failure, stats)
         };
         let mut backends: Vec<Arc<Backend>> = svc.backends.iter().map(|b| Arc::new(make(&b.url, b.weight).with_name(b.name.as_deref()).with_max_input_chars(b.max_input_chars))).collect();
         if let Some(f) = &svc.fallback {
             backends.push(Arc::new(make(&f.url, 1).with_name(f.name.as_deref()).with_max_input_chars(f.max_input_chars).into_fallback(f.request_timeout_ms)));
         }
-        if svc.is_configured() && backends.iter().all(|b| b.is_disabled()) {
-            tracing::error!(service = %kind, "all backends disabled; requests will get 503");
+        if backends.iter().all(|b| b.is_disabled()) {
+            tracing::error!(service = %name, "all backends disabled; requests will get 503");
         }
-        let old: Vec<String> = prev.map(|p| p.service(kind).backends.iter().map(|b| b.url.clone()).collect()).unwrap_or_default();
-        let new: Vec<String> = svc.urls().map(String::from).collect();
-        // 選填的 chat 新舊設定都沒有時不列出
-        if !old.is_empty() || !new.is_empty() {
-            changes.insert(
-                kind.to_string(),
-                Changes {
-                    added: if prev.is_some() { new.iter().filter(|u| !old.contains(u)).cloned().collect() } else { new.clone() },
-                    removed: old.iter().filter(|u| !new.contains(u)).cloned().collect(),
-                },
-            );
-        }
-        services.push(ServicePool::new(kind, svc, backends));
+        pools.push(ServicePool::new(*kind, name, svc, backends));
     }
+    // 新舊設定的所有後端池（含 reload 時被移除的 chat 群組）
+    let mut names: Vec<String> = pools.iter().map(|p| p.name.clone()).collect();
+    if let Some(p) = prev {
+        let removed: Vec<String> = p.services().map(|s| s.name.clone()).filter(|n| !names.contains(n)).collect();
+        names.extend(removed);
+    }
+    for name in names {
+        let urls = |s: Option<&ServicePool>| -> Vec<String> { s.map(|s| s.backends.iter().map(|b| b.url.clone()).collect()).unwrap_or_default() };
+        let old = urls(prev.and_then(|p| p.service(&name)));
+        let new = urls(pools.iter().find(|p| p.name == name));
+        changes.insert(
+            name,
+            Changes {
+                added: if prev.is_some() { new.iter().filter(|u| !old.contains(u)).cloned().collect() } else { new.clone() },
+                removed: old.iter().filter(|u| !new.contains(u)).cloned().collect(),
+            },
+        );
+    }
+    drop(services);
 
     let report = LoadReport { version, config_path: config.path.display().to_string(), changes, disabled, warnings: Vec::new() };
-    let mut services = services.into_iter();
-    let pool = Pool {
-        version,
-        loaded_at_unix: unix_now(),
-        config: Arc::new(config),
-        embedding: services.next().unwrap(),
-        reranker: services.next().unwrap(),
-        decision: services.next().unwrap(),
-        chat: services.next().unwrap(),
-    };
+    let mut pools = pools.into_iter();
+    let embedding = pools.next().unwrap();
+    let reranker = pools.next().unwrap();
+    let decision = pools.next().unwrap();
+    let chat = pools.map(|p| (p.name.trim_start_matches("chat/").to_string(), p)).collect();
+    let pool = Pool { version, loaded_at_unix: unix_now(), config: Arc::new(config), embedding, reranker, decision, chat };
     (pool, report)
 }

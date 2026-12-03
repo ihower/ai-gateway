@@ -1,5 +1,6 @@
 //! 設定檔 `config.yaml` 的載入與驗證（SPEC §2）。
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ pub enum ServiceKind {
     Embedding,
     Reranker,
     Decision,
-    /// OpenAI `/v1/chat/completions`；選填，未設定時沒有後端。
+    /// OpenAI chat completions；選填，可分成多個群組（`services.chat.groups`），各組有自己的後端池。
     Chat,
 }
 
@@ -49,20 +50,41 @@ pub struct Config {
     pub embedding: ServiceConfig,
     pub reranker: ServiceConfig,
     pub decision: ServiceConfig,
-    /// 選填；未設定時 `backends` 為空（見 `ServiceConfig::is_configured`）。
-    pub chat: ServiceConfig,
+    /// 選填；未設定時沒有任何群組。
+    pub chat: ChatConfig,
     /// 以 decision 後端提供 rerank（SPEC §6.4）；`None` 表示未啟用。
     pub decision_reranker: Option<DecisionRerankerConfig>,
 }
 
 impl Config {
-    pub fn service(&self, kind: ServiceKind) -> &ServiceConfig {
-        match kind {
-            ServiceKind::Embedding => &self.embedding,
-            ServiceKind::Reranker => &self.reranker,
-            ServiceKind::Decision => &self.decision,
-            ServiceKind::Chat => &self.chat,
-        }
+    /// 所有後端池的設定：(名稱, 種類, 設定)。名稱為 `embedding`、`reranker`、`decision`，
+    /// chat 每個群組一個，名稱為 `chat/<group>`（見 `chat_service_name`）。
+    pub fn services(&self) -> Vec<(String, ServiceKind, &ServiceConfig)> {
+        let fixed = [
+            (ServiceKind::Embedding, &self.embedding),
+            (ServiceKind::Reranker, &self.reranker),
+            (ServiceKind::Decision, &self.decision),
+        ];
+        let chat = self.chat.groups.iter().map(|(g, c)| (chat_service_name(g), ServiceKind::Chat, c));
+        fixed.into_iter().map(|(k, c)| (k.as_str().to_string(), k, c)).chain(chat).collect()
+    }
+}
+
+/// chat 群組的後端池名稱（status、log、`/healthcheck`、metrics 共用）。
+pub fn chat_service_name(group: &str) -> String {
+    format!("chat/{group}")
+}
+
+/// `services.chat`：依 request 的 `model` 欄位分組，`POST /v1/chat/completions` 送到該 model 所屬群組的後端。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ChatConfig {
+    pub groups: BTreeMap<String, ServiceConfig>,
+}
+
+impl ChatConfig {
+    /// `model` 所屬的群組名稱。
+    pub fn group_of(&self, model: &str) -> Option<&str> {
+        self.groups.iter().find(|(_, g)| g.models.iter().any(|m| m == model)).map(|(name, _)| name.as_str())
     }
 }
 
@@ -118,7 +140,11 @@ impl Default for Tuning {
 #[derive(Debug, Clone, Serialize)]
 pub struct ServiceConfig {
     pub tuning: Tuning,
+    /// 探測請求帶的 `model`；chat 群組固定為 `models` 的第一個。
     pub probe_model: Option<String>,
+    /// chat 群組接受的 model 名稱；其他 service 為空。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
     pub backends: Vec<BackendConfig>,
     /// 所有 `backends` 都失效時才使用的後端（SPEC §8.6）。
     pub fallback: Option<FallbackConfig>,
@@ -127,16 +153,6 @@ pub struct ServiceConfig {
 }
 
 impl ServiceConfig {
-    /// 未設定的選填 service（目前只有 chat）。
-    fn unconfigured(defaults: &Tuning) -> Self {
-        ServiceConfig { tuning: defaults.clone(), probe_model: None, backends: Vec::new(), fallback: None, chunking: None }
-    }
-
-    /// 設定檔中有這個 service（至少一個後端）。
-    pub fn is_configured(&self) -> bool {
-        !self.backends.is_empty()
-    }
-
     /// 所有後端 URL，fallback 排在最後。
     pub fn urls(&self) -> impl Iterator<Item = &str> {
         self.backends.iter().map(|b| b.url.as_str()).chain(self.fallback.iter().map(|f| f.url.as_str()))
@@ -293,7 +309,7 @@ struct RawServices {
     reranker: RawService,
     decision: RawService,
     #[serde(default)]
-    chat: Option<RawService>,
+    chat: Option<RawChat>,
     #[serde(default)]
     decision_reranker: Option<DecisionRerankerConfig>,
 }
@@ -322,9 +338,71 @@ impl RawTuning {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawChat {
+    groups: BTreeMap<String, RawService>,
+    // 各群組的預設值，群組內可再覆寫
+    connect_timeout_ms: Option<u64>,
+    request_timeout_ms: Option<u64>,
+    max_retries: Option<u32>,
+    unhealthy_threshold: Option<u32>,
+    unhealthy_cooldown_secs: Option<u64>,
+}
+
+impl RawChat {
+    fn into_config(self, defaults: &Tuning) -> anyhow::Result<ChatConfig> {
+        let overrides = RawTuning {
+            connect_timeout_ms: self.connect_timeout_ms,
+            request_timeout_ms: self.request_timeout_ms,
+            max_retries: self.max_retries,
+            unhealthy_threshold: self.unhealthy_threshold,
+            unhealthy_cooldown_secs: self.unhealthy_cooldown_secs,
+        };
+        let chat_defaults = overrides.apply(defaults);
+        if self.groups.is_empty() {
+            bail!("services.chat.groups must contain at least one group");
+        }
+        let mut groups = BTreeMap::new();
+        for (name, raw) in self.groups {
+            let valid = !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+            if !valid {
+                bail!("services.chat.groups: invalid group name {name:?} (use a-z, 0-9, '-' and '_')");
+            }
+            let section = format!("chat.groups.{name}");
+            if raw.probe_model.is_some() {
+                bail!("services.{section}: probe_model is not supported for chat groups (the first of models is used)");
+            }
+            if raw.models.is_empty() {
+                bail!("services.{section}.models must contain at least one model");
+            }
+            let mut cfg = raw.into_config(ServiceKind::Chat, &section, &chat_defaults)?;
+            for m in &cfg.models {
+                if m.trim().is_empty() || m.trim() != m {
+                    bail!("services.{section}.models: invalid model name {m:?}");
+                }
+                if let Some((other, _)) = groups.iter().find(|(_, g): &(&String, &ServiceConfig)| g.models.contains(m)) {
+                    bail!("services.chat.groups: model {m:?} is listed in both {other} and {name}");
+                }
+                if cfg.models.iter().filter(|x| *x == m).count() > 1 {
+                    bail!("services.{section}.models: duplicate model {m:?}");
+                }
+            }
+            // model 原樣轉送，後端必須認得這個名稱，所以探測就用它
+            cfg.probe_model = cfg.models.first().cloned();
+            groups.insert(name, cfg);
+        }
+        Ok(ChatConfig { groups })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawService {
     #[serde(default)]
     probe_model: Option<String>,
+    /// 只有 chat 群組可設定。
+    #[serde(default)]
+    models: Vec<String>,
     backends: Vec<BackendConfig>,
     #[serde(default)]
     fallback: Option<FallbackConfig>,
@@ -339,7 +417,8 @@ struct RawService {
 }
 
 impl RawService {
-    fn into_config(self, kind: ServiceKind, defaults: &Tuning) -> anyhow::Result<ServiceConfig> {
+    /// `section` 為錯誤訊息中 `services.` 之後的路徑，例如 `embedding`、`chat.groups.ocr`。
+    fn into_config(self, kind: ServiceKind, section: &str, defaults: &Tuning) -> anyhow::Result<ServiceConfig> {
         let overrides = RawTuning {
             connect_timeout_ms: self.connect_timeout_ms,
             request_timeout_ms: self.request_timeout_ms,
@@ -349,68 +428,71 @@ impl RawService {
         };
         let tuning = overrides.apply(defaults);
         if tuning.unhealthy_threshold == 0 {
-            bail!("services.{kind}.unhealthy_threshold must be at least 1");
+            bail!("services.{section}.unhealthy_threshold must be at least 1");
         }
         if self.backends.is_empty() {
-            bail!("services.{kind}.backends must contain at least one backend");
+            bail!("services.{section}.backends must contain at least one backend");
         }
         let mut backends = Vec::with_capacity(self.backends.len());
         for b in self.backends {
-            let url = normalize_url(&b.url).with_context(|| format!("services.{kind}.backends: invalid url {:?}", b.url))?;
+            let url = normalize_url(&b.url).with_context(|| format!("services.{section}.backends: invalid url {:?}", b.url))?;
             if b.weight == 0 {
-                bail!("services.{kind}.backends: weight of {url} must be at least 1");
+                bail!("services.{section}.backends: weight of {url} must be at least 1");
             }
             if backends.iter().any(|x: &BackendConfig| x.url == url) {
-                bail!("services.{kind}.backends: duplicate url {url}");
+                bail!("services.{section}.backends: duplicate url {url}");
             }
-            let name = check_name(kind, b.name, &url, &backends)?;
-            check_max_input_chars(kind, &url, b.max_input_chars)?;
+            let name = check_name(section, b.name, &url, &backends)?;
+            check_max_input_chars(kind, section, &url, b.max_input_chars)?;
             backends.push(BackendConfig { url, name, weight: b.weight, max_input_chars: b.max_input_chars });
         }
         let fallback = match self.fallback {
             Some(f) => {
-                let url = normalize_url(&f.url).with_context(|| format!("services.{kind}.fallback: invalid url {:?}", f.url))?;
+                let url = normalize_url(&f.url).with_context(|| format!("services.{section}.fallback: invalid url {:?}", f.url))?;
                 if backends.iter().any(|b| b.url == url) {
-                    bail!("services.{kind}.fallback: {url} is also listed in backends");
+                    bail!("services.{section}.fallback: {url} is also listed in backends");
                 }
-                let name = check_name(kind, f.name, &url, &backends)?;
-                check_max_input_chars(kind, &url, f.max_input_chars)?;
+                let name = check_name(section, f.name, &url, &backends)?;
+                check_max_input_chars(kind, section, &url, f.max_input_chars)?;
                 Some(FallbackConfig { url, name, request_timeout_ms: f.request_timeout_ms, max_input_chars: f.max_input_chars })
             }
             None => None,
         };
+        if !self.models.is_empty() && kind != ServiceKind::Chat {
+            bail!("services.{section}.models is only supported for chat groups");
+        }
         if let Some(c) = &self.chunking {
             if kind != ServiceKind::Reranker {
-                bail!("services.{kind}.chunking is only supported for reranker");
+                bail!("services.{section}.chunking is only supported for reranker");
             }
-            c.validate(&format!("services.{kind}"))?;
+            c.validate(&format!("services.{section}"))?;
         }
-        Ok(ServiceConfig { tuning, probe_model: self.probe_model, backends, fallback, chunking: self.chunking })
+        Ok(ServiceConfig { tuning, probe_model: self.probe_model, models: self.models, backends, fallback, chunking: self.chunking })
     }
 }
 
 /// `max_input_chars` 只對整包轉發的 decision / chat 有意義；embedding / reranker 由 gateway 拆分，另有 chunking。
-fn check_max_input_chars(kind: ServiceKind, url: &str, limit: Option<usize>) -> anyhow::Result<()> {
+fn check_max_input_chars(kind: ServiceKind, section: &str, url: &str, limit: Option<usize>) -> anyhow::Result<()> {
     match limit {
         None => Ok(()),
         Some(_) if !matches!(kind, ServiceKind::Decision | ServiceKind::Chat) => {
-            bail!("services.{kind}: max_input_chars is only supported for decision and chat")
+            bail!("services.{section}: max_input_chars is only supported for decision and chat")
         }
-        Some(0) => bail!("services.{kind}: max_input_chars of {url} must be at least 1"),
+        Some(0) => bail!("services.{section}: max_input_chars of {url} must be at least 1"),
         Some(_) => Ok(()),
     }
 }
 
 /// 驗證選填的 `name`：去除前後空白、不可為空字串，同一 service 內不可與其他後端的顯示名稱重複。
-fn check_name(kind: ServiceKind, name: Option<String>, url: &str, others: &[BackendConfig]) -> anyhow::Result<Option<String>> {
+fn check_name(section: &str, name: Option<String>, url: &str, others: &[BackendConfig]) -> anyhow::Result<Option<String>> {
     let name = match name {
-        Some(n) if n.trim().is_empty() => bail!("services.{kind}: name of {url} must not be empty"),
+        Some(n) if n.trim().is_empty() => bail!("services.{section}: name of {url} must not be empty"),
         Some(n) => Some(n.trim().to_string()),
         None => None,
     };
     let display = name.as_deref().unwrap_or(url);
     if others.iter().any(|b| b.display_name() == display) {
-        bail!("services.{kind}: duplicate backend name {display:?}");
+        bail!("services.{section}: duplicate backend name {display:?}");
     }
     Ok(name)
 }
@@ -450,12 +532,12 @@ pub fn parse(text: &str, path: &Path) -> anyhow::Result<Config> {
     Ok(Config {
         server,
         probe: raw.probe,
-        embedding: raw.services.embedding.into_config(ServiceKind::Embedding, &defaults)?,
-        reranker: raw.services.reranker.into_config(ServiceKind::Reranker, &defaults)?,
-        decision: raw.services.decision.into_config(ServiceKind::Decision, &defaults)?,
+        embedding: raw.services.embedding.into_config(ServiceKind::Embedding, "embedding", &defaults)?,
+        reranker: raw.services.reranker.into_config(ServiceKind::Reranker, "reranker", &defaults)?,
+        decision: raw.services.decision.into_config(ServiceKind::Decision, "decision", &defaults)?,
         chat: match raw.services.chat {
-            Some(c) => c.into_config(ServiceKind::Chat, &defaults)?,
-            None => ServiceConfig::unconfigured(&defaults),
+            Some(c) => c.into_config(&defaults)?,
+            None => ChatConfig::default(),
         },
         decision_reranker: raw.services.decision_reranker,
         path,
@@ -584,18 +666,43 @@ services:
     }
 
     #[test]
-    fn chat_is_optional() {
+    fn chat_is_optional_and_grouped_by_model() {
         let c = parse(SAMPLE, Path::new("c.yaml")).unwrap();
-        assert!(!c.chat.is_configured());
-        assert_eq!(c.chat.urls().count(), 0);
-        let with_chat = format!("{SAMPLE}  chat:\n    probe_model: qwen\n    request_timeout_ms: 600000\n    backends: [{{url: \"http://10.0.0.5:1/\"}}]\n");
-        let c = parse(&with_chat, Path::new("c.yaml")).unwrap();
-        assert!(c.chat.is_configured());
-        assert_eq!(c.chat.backends[0].url, "http://10.0.0.5:1");
-        assert_eq!(c.chat.probe_model.as_deref(), Some("qwen"));
-        assert_eq!((c.chat.tuning.request_timeout_ms, c.chat.tuning.max_retries), (600000, 2));
-        let empty = format!("{SAMPLE}  chat:\n    backends: []\n");
-        assert!(parse(&empty, Path::new("c.yaml")).unwrap_err().to_string().contains("services.chat.backends"));
+        assert!(c.chat.groups.is_empty());
+        assert_eq!(c.services().len(), 3);
+        let chat = |body: &str| format!("{SAMPLE}  chat:\n{body}");
+        let ocr = "      ocr:\n        models: [ocr-1, ocr-1-alias]\n        backends: [{url: \"http://10.0.0.5:1/\"}]\n";
+        let two = chat(&format!(
+            "    request_timeout_ms: 600000\n    groups:\n{ocr}      plamo:\n        models: [plamo]\n        max_retries: 0\n        backends: [{{url: \"http://10.0.0.5:1\"}}]\n"
+        ));
+        let c = parse(&two, Path::new("c.yaml")).unwrap();
+        let g = &c.chat.groups["ocr"];
+        assert_eq!(g.backends[0].url, "http://10.0.0.5:1");
+        assert_eq!(g.probe_model.as_deref(), Some("ocr-1"), "probe uses the first model");
+        // chat 層級覆寫 defaults，群組層級再覆寫 chat 層級；同一 URL 可出現在不同群組
+        assert_eq!((g.tuning.request_timeout_ms, g.tuning.max_retries), (600000, 2));
+        assert_eq!((c.chat.groups["plamo"].tuning.request_timeout_ms, c.chat.groups["plamo"].tuning.max_retries), (600000, 0));
+        assert_eq!((c.chat.group_of("ocr-1-alias"), c.chat.group_of("plamo"), c.chat.group_of("x")), (Some("ocr"), Some("plamo"), None));
+        let names: Vec<String> = c.services().into_iter().map(|(n, _, _)| n).collect();
+        assert_eq!(names, ["embedding", "reranker", "decision", "chat/ocr", "chat/plamo"]);
+
+        let one = |name: &str, extra: &str| format!("    groups:\n      {name}:\n{extra}        backends: [{{url: \"http://10.0.0.5:1\"}}]\n");
+        for (bad, msg) in [
+            ("    groups: {}\n".to_string(), "at least one group"),
+            ("    groups:\n      ocr:\n        models: [a]\n        backends: []\n".to_string(), "services.chat.groups.ocr.backends"),
+            (one("OCR", "        models: [a]\n"), "invalid group name"),
+            (one("ocr", ""), "models must contain at least one model"),
+            (one("ocr", "        models: [a, a]\n"), "duplicate model"),
+            (one("ocr", "        models: [\" a\"]\n"), "invalid model name"),
+            (one("ocr", "        models: [a]\n        probe_model: a\n"), "probe_model is not supported"),
+            (format!("{}      b:\n        models: [a]\n        backends: [{{url: \"http://10.0.0.6:1\"}}]\n", one("ocr", "        models: [a]\n")), "listed in both"),
+            ("    backends: [{url: \"http://10.0.0.5:1\"}]\n".to_string(), "unknown field"),
+        ] {
+            let err = format!("{:#}", parse(&chat(&bad), Path::new("c.yaml")).unwrap_err());
+            assert!(err.contains(msg), "{bad}: {err}");
+        }
+        let err = format!("{:#}", parse(&SAMPLE.replace("    probe_model: clef-flash\n", "    models: [x]\n"), Path::new("c.yaml")).unwrap_err());
+        assert!(err.contains("only supported for chat groups"), "{err}");
     }
 
     #[test]

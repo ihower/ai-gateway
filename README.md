@@ -14,7 +14,7 @@
 
 - Embedding / reranker：多筆 input / documents 平分到各後端並行處理，再合併回應
 - Rerank 長文件切段：超過設定字元數的 document 切成重疊的多段分別算分，取最高分（`/v2/rerank` 與 `/decision/v2/rerank` 都支援）
-- Decision / chat：整個 request 輪流分派到單一後端，chat 支援 `stream: true` 串流轉發
+- Decision / chat：整個 request 輪流分派到單一後端，chat 支援 `stream: true` 串流轉發，並依 request 的 `model` 分到不同群組的後端
 - 啟動與 reload 時實際打一次各後端 API，連不上的後端停用到下次 reload
 - `ai-gateway reload` 熱重載後端清單，進行中的 request 用舊清單完成
 
@@ -123,7 +123,7 @@ Gateway 以 JSON 格式輸出全部日誌到 stdout，同時寫到 `logs/` 下�
 | `ai-gateway-embedding.log.YYYY-MM-DD` | `/v1/embeddings` 的 access log |
 | `ai-gateway-reranker.log.YYYY-MM-DD` | `/v2/rerank` 的 access log |
 | `ai-gateway-decision.log.YYYY-MM-DD` | `/v1/systemone`、`/decision/v2/rerank` 的 access log |
-| `ai-gateway-chat.log.YYYY-MM-DD` | `/v1/chat/completions` 的 access log |
+| `ai-gateway-chat-<組名>.log.YYYY-MM-DD` | `/v1/chat/completions` 的 access log，每個 chat 群組一個檔 |
 | `ai-gateway.log.YYYY-MM-DD` | 其餘日誌：啟動、reload、重試 / fallback 警告、錯誤，以及其他路徑（例如 404）的 access log |
 
 每個 request 會寫一行 access log（`"target":"access"`），包含狀態碼、耗時、呼叫過的後端與結果、是否用到 fallback，以及後端回報的 `usage`（token 數），欄位見 SPEC §9.1。
@@ -143,9 +143,9 @@ tail -f logs/ai-gateway-reranker.log.$(date -u +%F) | jq -c .fields
 | POST | `/v1/embeddings` | OpenAI 格式 embedding |
 | POST | `/v2/rerank` | Cohere v2 格式 rerank |
 | POST | `/v1/systemone` | Decision（Jev / SystemOne 格式） |
-| POST | `/v1/chat/completions` | OpenAI 格式 chat completions（選填，需設定 `services.chat`） |
+| POST | `/v1/chat/completions` | OpenAI 格式 chat completions，依 `model` 送到 `services.chat.groups` 中對應的群組（選填） |
 | GET | `/healthz`、`/readyz` | 健康檢查 |
-| GET | `/healthcheck/{service}` | 單一 service 健康檢查，任一一般後端（不含 fallback）可用即 `200` |
+| GET | `/healthcheck/{service}` | 單一 service 健康檢查，任一一般後端（不含 fallback）可用即 `200`；chat 群組為 `chat/<組名>`，`chat` 則每一組都要正常 |
 | GET | `/admin/backends`、`/admin/config`、`/metrics` | 管理埠（唯讀） |
 
 ## 部署

@@ -1,6 +1,6 @@
 //! 後端池：後端狀態、加權輪流挑選與拆分比例（SPEC §4.2、§8.1、§8.2）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -71,7 +71,8 @@ impl Drop for InflightGuard {
 }
 
 pub struct Backend {
-    pub service: ServiceKind,
+    /// 所屬後端池的名稱（`embedding`、`chat/ocr` 等），用於日誌。
+    pub service: String,
     pub url: String,
     /// 顯示用名稱；設定未填時等於 url。
     pub name: String,
@@ -104,9 +105,9 @@ pub enum BackendState {
 }
 
 impl Backend {
-    pub fn new(service: ServiceKind, url: String, weight: u32, disabled: Option<String>, stats: Arc<BackendStats>) -> Self {
+    pub fn new(service: &str, url: String, weight: u32, disabled: Option<String>, stats: Arc<BackendStats>) -> Self {
         Backend {
-            service,
+            service: service.to_string(),
             name: url.clone(),
             url,
             weight,
@@ -245,6 +246,8 @@ impl Backend {
 
 pub struct ServicePool {
     pub kind: ServiceKind,
+    /// 後端池名稱：`embedding`、`reranker`、`decision`，chat 群組為 `chat/<group>`。
+    pub name: String,
     pub tuning: Tuning,
     pub probe_model: Option<String>,
     /// 一般後端在前，fallback（若有）排在最後。
@@ -256,7 +259,7 @@ pub struct ServicePool {
 }
 
 impl ServicePool {
-    pub fn new(kind: ServiceKind, cfg: &ServiceConfig, backends: Vec<Arc<Backend>>) -> Self {
+    pub fn new(kind: ServiceKind, name: &str, cfg: &ServiceConfig, backends: Vec<Arc<Backend>>) -> Self {
         debug_assert!(backends.iter().rev().skip(1).all(|b| !b.fallback), "fallback must be last");
         let weights: Vec<u32> = backends.iter().filter(|b| !b.fallback).map(|b| b.weight).collect();
         let client = reqwest::Client::builder()
@@ -268,6 +271,7 @@ impl ServicePool {
             .expect("reqwest client");
         ServicePool {
             kind,
+            name: name.to_string(),
             tuning: cfg.tuning.clone(),
             probe_model: cfg.probe_model.clone(),
             backends,
@@ -384,57 +388,57 @@ pub struct Pool {
     pub embedding: ServicePool,
     pub reranker: ServicePool,
     pub decision: ServicePool,
-    /// 未設定時沒有後端。
-    pub chat: ServicePool,
+    /// chat 群組名稱 → 後端池；未設定 chat 時為空。
+    pub chat: BTreeMap<String, ServicePool>,
 }
 
 impl Pool {
-    pub fn service(&self, kind: ServiceKind) -> &ServicePool {
-        match kind {
-            ServiceKind::Embedding => &self.embedding,
-            ServiceKind::Reranker => &self.reranker,
-            ServiceKind::Decision => &self.decision,
-            ServiceKind::Chat => &self.chat,
-        }
+    /// 所有後端池：embedding、reranker、decision，再依名稱排序的 chat 群組。
+    pub fn services(&self) -> impl Iterator<Item = &ServicePool> + '_ {
+        [&self.embedding, &self.reranker, &self.decision].into_iter().chain(self.chat.values())
     }
 
-    /// 設定檔中有設定的 service（選填的 chat 未設定時略過）。
-    pub fn configured(&self) -> impl Iterator<Item = ServiceKind> + '_ {
-        ServiceKind::ALL.into_iter().filter(|k| !self.service(*k).backends.is_empty())
+    /// 以名稱（`embedding`、`chat/ocr` 等）找後端池。
+    pub fn service(&self, name: &str) -> Option<&ServicePool> {
+        self.services().find(|s| s.name == name)
     }
 
-    pub fn stats_by_url(&self) -> HashMap<(ServiceKind, String), Arc<BackendStats>> {
-        ServiceKind::ALL
-            .iter()
-            .flat_map(|k| self.service(*k).backends.iter().map(move |b| ((*k, b.url.clone()), b.stats.clone())))
+    /// request 的 `model` 所屬 chat 群組的後端池。
+    pub fn chat_for_model(&self, model: &str) -> Option<&ServicePool> {
+        self.chat.get(self.config.chat.group_of(model)?)
+    }
+
+    pub fn stats_by_url(&self) -> HashMap<(String, String), Arc<BackendStats>> {
+        self.services()
+            .flat_map(|s| s.backends.iter().map(move |b| ((s.name.clone(), b.url.clone()), b.stats.clone())))
             .collect()
     }
 
     /// 將所有後端（含 fallback）的累計統計歸零。
     pub fn reset_stats(&self) {
-        for k in ServiceKind::ALL {
-            for b in &self.service(k).backends {
+        for s in self.services() {
+            for b in &s.backends {
                 b.stats.reset();
             }
         }
     }
 
-    /// 所有後端與其編號（從 1 起的流水號），順序同 `status` 輸出：service 依名稱排序，其內依設定順序（fallback 在最後）。
+    /// 所有後端與其編號（從 1 起的流水號），順序同 `status` 輸出：後端池依名稱排序，其內依設定順序（fallback 在最後）。
     /// 設定變動後 reload 編號可能改變。
-    pub fn numbered(&self) -> Vec<(u32, ServiceKind, &Arc<Backend>)> {
-        let mut kinds = ServiceKind::ALL;
-        kinds.sort_by_key(|k| k.as_str());
-        kinds.into_iter().flat_map(|k| self.service(k).backends.iter().map(move |b| (k, b))).zip(1..).map(|((k, b), id)| (id, k, b)).collect()
+    pub fn numbered(&self) -> Vec<(u32, &ServicePool, &Arc<Backend>)> {
+        let mut services: Vec<&ServicePool> = self.services().collect();
+        services.sort_by(|a, b| a.name.cmp(&b.name));
+        services.into_iter().flat_map(|s| s.backends.iter().map(move |b| (s, b))).zip(1..).map(|((s, b), id)| (id, s, b)).collect()
     }
 
     pub fn status(&self) -> PoolStatus {
         let numbered = self.numbered();
         let services = self
-            .configured()
-            .map(|k| {
+            .services()
+            .map(|svc| {
                 let backends = numbered
                     .iter()
-                    .filter(|(_, kind, _)| *kind == k)
+                    .filter(|(_, s, _)| s.name == svc.name)
                     .map(|(id, _, b)| BackendStatus {
                         id: *id,
                         name: b.name.clone(),
@@ -450,7 +454,7 @@ impl Pool {
                         errors: b.stats.errors.load(Ordering::Relaxed),
                     })
                     .collect();
-                (k.as_str().to_string(), backends)
+                (svc.name.clone(), backends)
             })
             .collect();
         PoolStatus {
@@ -512,6 +516,7 @@ mod tests {
         let cfg = ServiceConfig {
             tuning: Tuning::default(),
             probe_model: None,
+            models: Vec::new(),
             backends: weights.iter().enumerate().map(|(i, w)| BackendConfig { url: format!("http://b{i}"), name: None, weight: *w, max_input_chars: None }).collect(),
             fallback: None,
             chunking: None,
@@ -522,14 +527,14 @@ mod tests {
             .enumerate()
             .map(|(i, b)| {
                 let reason = disabled.contains(&i).then(|| "down".to_string());
-                Arc::new(Backend::new(ServiceKind::Embedding, b.url.clone(), b.weight, reason, Default::default()))
+                Arc::new(Backend::new("embedding", b.url.clone(), b.weight, reason, Default::default()))
             })
             .collect();
         if let Some(reason) = fallback {
-            let b = Backend::new(ServiceKind::Embedding, "http://fb".into(), 1, reason.map(String::from), Default::default());
+            let b = Backend::new("embedding", "http://fb".into(), 1, reason.map(String::from), Default::default());
             backends.push(Arc::new(b.into_fallback(None)));
         }
-        ServicePool::new(ServiceKind::Embedding, &cfg, backends)
+        ServicePool::new(ServiceKind::Embedding, "embedding", &cfg, backends)
     }
 
     #[test]

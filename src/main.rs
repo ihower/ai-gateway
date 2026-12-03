@@ -3,7 +3,6 @@ use std::process::ExitCode;
 
 use ai_gateway::control::{self, ClientError, Command};
 use ai_gateway::probe::{LoadReport, build_pool};
-use ai_gateway::config::ServiceKind;
 use ai_gateway::{config, server};
 use clap::{Parser, Subcommand};
 
@@ -54,22 +53,18 @@ enum Cmd {
     Disable {
         /// `status` 顯示的編號（如 3），或後端的 name / url
         backend: String,
-        /// 只套用到指定的 service；省略時套用到所有符合的 service
-        #[arg(long, value_parser = parse_service)]
-        service: Option<ServiceKind>,
+        /// 只套用到指定的 service（embedding、reranker、decision、chat/<group>；chat 代表所有群組）；省略時套用到所有符合的 service
+        #[arg(long)]
+        service: Option<String>,
     },
     /// 強制啟用後端（含 reload 探測失敗被停用者），並清除 unhealthy 狀態，直到下次 reload 重新探測
     Enable {
         /// `status` 顯示的編號（如 3），或後端的 name / url
         backend: String,
-        /// 只套用到指定的 service；省略時套用到所有符合的 service
-        #[arg(long, value_parser = parse_service)]
-        service: Option<ServiceKind>,
+        /// 只套用到指定的 service（embedding、reranker、decision、chat/<group>；chat 代表所有群組）；省略時套用到所有符合的 service
+        #[arg(long)]
+        service: Option<String>,
     },
-}
-
-fn parse_service(s: &str) -> Result<ServiceKind, String> {
-    ServiceKind::ALL.into_iter().find(|k| k.as_str() == s).ok_or_else(|| "expected one of: embedding, reranker, decision, chat".to_string())
 }
 
 #[tokio::main]
@@ -176,9 +171,10 @@ async fn check(config_path: &std::path::Path, json: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let services: Vec<_> = config::ServiceKind::ALL
-        .iter()
-        .flat_map(|k| config.service(*k).urls().map(move |u| (*k, u.to_string())))
+    let services: Vec<(String, String)> = config
+        .services()
+        .into_iter()
+        .flat_map(|(name, _, svc)| svc.urls().map(move |u| (name.clone(), u.to_string())).collect::<Vec<_>>())
         .collect();
     let path = config.path.display().to_string();
     let (_, report) = build_pool(config, 0, None).await;
@@ -187,7 +183,7 @@ async fn check(config_path: &std::path::Path, json: bool) -> ExitCode {
     } else {
         println!("config OK: {path}");
         for (kind, url) in services {
-            match report.disabled.iter().find(|d| d.service == kind.as_str() && d.url == url) {
+            match report.disabled.iter().find(|d| d.service == kind && d.url == url) {
                 Some(d) => println!("{kind:<10} {url}  DISABLED ({})", d.reason),
                 None => println!("{kind:<10} {url}  ok"),
             }
@@ -256,7 +252,7 @@ async fn status(config_path: &std::path::Path, json: bool) -> ExitCode {
             let reason = b.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
             let role = if b.fallback { " [fallback]" } else { "" };
             // decision / chat 沒有筆數概念，不顯示 items
-            let items = if service == "decision" || service == "chat" { String::new() } else { format!(" items={}", b.items) };
+            let items = if service == "decision" || service.starts_with("chat/") { String::new() } else { format!(" items={}", b.items) };
             println!(
                 "#{:<3} {service:<10} {:<width$} {:<10} inflight={} requests={}{items} errors={}{role}{reason}",
                 b.id,

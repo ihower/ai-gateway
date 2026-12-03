@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, watch};
 
-use crate::backend::{BackendState, Pool};
+use crate::backend::{BackendState, Pool, ServicePool};
 use crate::config::{self, ServerConfig, ServiceKind};
 use crate::probe::{LoadReport, build_pool};
 use crate::upstream::{CallLog, REQUEST_ID};
@@ -92,25 +92,26 @@ impl App {
     /// 手動停用後端，直到下次 reload 重新探測。`target` 為 `status` 顯示的編號，或比對後端的 `name` / url；
     /// 以 name / url 指定且未給 `service` 時套用到所有符合的 service。
     /// 與 reload 互斥：停用的是目前生效的池，不會在 reload 探測期間被新池蓋掉而沒有效果。
-    pub async fn disable_backend(&self, target: &str, service: Option<ServiceKind>) -> Result<DisableOutcome, String> {
+    pub async fn disable_backend(&self, target: &str, service: Option<&str>) -> Result<DisableOutcome, String> {
         self.set_backend_enabled(target, service, false).await
     }
 
     /// 強制啟用後端（解除手動停用、忽略探測失敗、清除 unhealthy），直到下次 reload 重新探測。
     /// 用於 reload 探測時後端只是排隊過久沒回應而被誤判失效的情況。指定方式同 `disable_backend`。
-    pub async fn enable_backend(&self, target: &str, service: Option<ServiceKind>) -> Result<DisableOutcome, String> {
+    pub async fn enable_backend(&self, target: &str, service: Option<&str>) -> Result<DisableOutcome, String> {
         self.set_backend_enabled(target, service, true).await
     }
 
-    async fn set_backend_enabled(&self, target: &str, service: Option<ServiceKind>, enable: bool) -> Result<DisableOutcome, String> {
+    async fn set_backend_enabled(&self, target: &str, service: Option<&str>, enable: bool) -> Result<DisableOutcome, String> {
         let _serialized = self.reload_lock.lock().await;
         let pool = self.pool.load_full();
         let by_id = target.parse::<u32>().ok();
         let matches: Vec<_> = pool
             .numbered()
             .into_iter()
-            .filter(|(id, kind, b)| {
-                service.is_none_or(|s| s == *kind) && if let Some(n) = by_id { *id == n } else { b.name == target || b.url == target }
+            .filter(|(id, svc, b)| {
+                service.is_none_or(|s| service_matches(&svc.name, s))
+                    && if let Some(n) = by_id { *id == n } else { b.name == target || b.url == target }
             })
             .collect();
         if matches.is_empty() {
@@ -122,10 +123,10 @@ impl App {
         }
         let (done, already) = if enable { ("enabled", "already enabled") } else { ("disabled", "already disabled") };
         let mut out = DisableOutcome::default();
-        for kind in ServiceKind::ALL {
-            let svc = pool.service(kind);
+        for svc in pool.services() {
+            let kind = &svc.name;
             let mut matched = false;
-            for (id, _, b) in matches.iter().filter(|(_, k, _)| *k == kind) {
+            for (id, _, b) in matches.iter().filter(|(_, s, _)| s.name == svc.name) {
                 matched = true;
                 let label = if b.name == b.url { b.url.clone() } else { format!("{} ({})", b.name, b.url) };
                 let changed = if enable { b.enable_manually() } else { b.disable_manually() };
@@ -153,7 +154,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/decision/v2/rerank", post(api::decision_rerank::handle))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/healthcheck/{service}", get(healthcheck))
+        .route("/healthcheck/{*service}", get(healthcheck))
         .layer(middleware::from_fn(access))
         .layer(DefaultBodyLimit::max(app.boot_server.max_body_bytes))
         .with_state(app)
@@ -226,6 +227,7 @@ impl AccessEntry {
                     method = self.method,
                     path = self.path,
                     service = $service,
+                    group = s.group.as_deref(),
                     status = self.status,
                     duration_ms = self.duration_ms,
                     total_ms,
@@ -242,13 +244,16 @@ impl AccessEntry {
             Some(ServiceKind::Embedding) => access!("access_embedding", "embedding"),
             Some(ServiceKind::Reranker) => access!("access_reranker", "reranker"),
             Some(ServiceKind::Decision) => access!("access_decision", "decision"),
-            Some(ServiceKind::Chat) => access!("access_chat", "chat"),
+            // 依 group 欄位分檔（見 logging::ChatLogs）；model 找不到群組（400 / 404）時沒有 group，寫到主檔
+            Some(ServiceKind::Chat) if s.group.is_some() => access!("access_chat", "chat"),
+            Some(ServiceKind::Chat) => access!("access", "chat"),
             None => access!("access", None::<&str>),
         }
     }
 }
 
 /// 端點對應的 service（依實際使用的後端）；`/decision/v2/rerank` 由 decision 後端處理，歸 decision。
+/// chat 的群組由 handler 依 `model` 記到 `CallLog`（找不到群組時不記）。
 pub fn service_of(path: &str) -> Option<ServiceKind> {
     match path {
         "/v1/embeddings" => Some(ServiceKind::Embedding),
@@ -307,7 +312,7 @@ async fn readyz(State(app): State<Arc<App>>) -> Response {
         return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"status": "draining"}))).into_response();
     }
     let pool = app.pool.load();
-    let unavailable: Vec<&str> = pool.configured().filter(|k| !pool.service(*k).has_usable()).map(|k| k.as_str()).collect();
+    let unavailable: Vec<&str> = pool.services().filter(|s| !s.has_usable()).map(|s| s.name.as_str()).collect();
     if unavailable.is_empty() {
         axum::Json(json!({"status": "ready"})).into_response()
     } else {
@@ -316,21 +321,42 @@ async fn readyz(State(app): State<Arc<App>>) -> Response {
 }
 
 /// 單一 service 的健康檢查：至少一個一般後端（不含 fallback）為 `enabled` 才回 `200`。
+/// `service` 為後端池名稱（`embedding`、`chat/ocr` 等）；`chat` 檢查所有群組，每一組都正常才回 `200`。
 /// 未知或未設定的 service 回 `404`；draining 時回 `503`。
 async fn healthcheck(State(app): State<Arc<App>>, Path(service): Path<String>) -> Response {
     let pool = app.pool.load();
-    let Some(kind) = pool.configured().find(|k| k.as_str() == service) else {
+    let pools: Vec<&ServicePool> = if service == "chat" { pool.chat.values().collect() } else { pool.service(&service).into_iter().collect() };
+    if pools.is_empty() {
         return (StatusCode::NOT_FOUND, axum::Json(json!({"status": "unknown_service", "service": service}))).into_response();
-    };
+    }
     if app.draining.load(Ordering::Relaxed) {
         return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"status": "draining", "service": service}))).into_response();
     }
-    let regular: Vec<_> = pool.service(kind).backends.iter().filter(|b| !b.fallback).collect();
-    let healthy = regular.iter().filter(|b| b.state() == BackendState::Enabled).count();
-    let ok = healthy > 0;
+    let counts = |svc: &ServicePool| {
+        let regular: Vec<_> = svc.backends.iter().filter(|b| !b.fallback).collect();
+        (regular.iter().filter(|b| b.state() == BackendState::Enabled).count(), regular.len())
+    };
+    let ok = pools.iter().all(|s| counts(s).0 > 0);
+    let (healthy, total) = pools.iter().map(|s| counts(s)).fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+    let mut body = json!({"status": if ok { "ok" } else { "unavailable" }, "service": service, "healthy": healthy, "total": total});
+    if service == "chat" {
+        let groups: serde_json::Map<String, serde_json::Value> = pool
+            .chat
+            .iter()
+            .map(|(g, s)| {
+                let (healthy, total) = counts(s);
+                (g.clone(), json!({"healthy": healthy, "total": total}))
+            })
+            .collect();
+        body["groups"] = groups.into();
+    }
     let status = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
-    let body = json!({"status": if ok { "ok" } else { "unavailable" }, "service": service, "healthy": healthy, "total": regular.len()});
     (status, axum::Json(body)).into_response()
+}
+
+/// `--service` 篩選：完全相同，或以 `chat` 指定所有 chat 群組。
+fn service_matches(name: &str, filter: &str) -> bool {
+    name == filter || name.strip_prefix(filter).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// 設定 `SO_REUSEPORT`，升級 binary 時新舊 process 可同時監聽同一個埠。
@@ -382,9 +408,9 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         Ok(_) => tracing::info!("all in-flight requests finished"),
         Err(_) => {
             let pool = app.pool.load();
-            let inflight: i64 = ServiceKind::ALL
-                .iter()
-                .flat_map(|k| pool.service(*k).backends.iter())
+            let inflight: i64 = pool
+                .services()
+                .flat_map(|s| s.backends.iter())
                 .map(|b| b.stats.inflight.load(Ordering::Relaxed))
                 .sum();
             tracing::warn!(inflight, "shutdown timeout reached; exiting with unfinished requests");

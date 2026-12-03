@@ -225,7 +225,7 @@ async fn start_gateway(yaml: impl FnOnce(&std::path::Path) -> String) -> (Gatewa
 
 /// 各後端成功處理的筆數（`BackendStats.items`），依設定順序，fallback 在最後。
 fn items(gw: &Gateway, kind: config::ServiceKind) -> Vec<u64> {
-    gw.app.pool.load().service(kind).backends.iter().map(|b| b.stats.items.load(Ordering::Relaxed)).collect()
+    gw.app.pool.load().service(kind.as_str()).unwrap().backends.iter().map(|b| b.stats.items.load(Ordering::Relaxed)).collect()
 }
 
 async fn post_json(url: &str, body: Value) -> (StatusCode, Value) {
@@ -337,10 +337,20 @@ async fn decision_round_robins_whole_request() {
     assert_eq!(m2.hits.load(Ordering::Relaxed), 2);
 }
 
-/// 在設定檔末尾（`services` 底下）加上 chat 區塊。
+/// 在設定檔末尾（`services` 底下）加上 chat 區塊：一個群組 `main`，接受 model `m`。
 fn with_chat(yaml: String, urls: &[&str]) -> String {
-    let list = urls.iter().map(|u| format!("\n      - url: \"{u}\"")).collect::<String>();
-    format!("{yaml}  chat:\n    backends:{list}\n")
+    with_chat_groups(yaml, &[("main", &["m"], urls)])
+}
+
+/// 同 `with_chat`，可設定多個群組：(群組名稱, models, 後端 URL)。
+fn with_chat_groups(yaml: String, groups: &[(&str, &[&str], &[&str])]) -> String {
+    let mut out = format!("{yaml}  chat:\n    groups:\n");
+    for (name, models, urls) in groups {
+        let models = models.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ");
+        let list = urls.iter().map(|u| format!("\n          - url: \"{u}\"")).collect::<String>();
+        out.push_str(&format!("      {name}:\n        models: [{models}]\n        backends:{list}\n"));
+    }
+    out
 }
 
 #[tokio::test]
@@ -349,7 +359,7 @@ async fn chat_round_robins_and_streams() {
     let (u2, m2) = spawn_mock(2).await;
     let (gw, report) = start_gateway(|d| with_chat(config_yaml(d, &[&u1], &[&u1], &[&u1]), &[&u1, &u2])).await;
     assert!(report.disabled.is_empty());
-    assert!(report.changes.contains_key("chat"));
+    assert!(report.changes.contains_key("chat/main"));
     let url = format!("{}/v1/chat/completions", gw.url);
     let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
     let mut seen = Vec::new();
@@ -376,7 +386,60 @@ async fn chat_round_robins_and_streams() {
     assert_eq!((status, out), (StatusCode::BAD_REQUEST, json!({"error": "too long"})));
 
     let st = gw.app.pool.load().status();
-    assert_eq!(st.services["chat"].len(), 2);
+    assert_eq!(st.services["chat/main"].len(), 2);
+}
+
+#[tokio::test]
+async fn chat_routes_by_model_to_groups() {
+    let (u1, m1) = spawn_mock(1).await;
+    let (u2, m2) = spawn_mock(2).await;
+    let (u3, m3) = spawn_mock(3).await;
+    let (gw, report) = start_gateway(|d| {
+        with_chat_groups(config_yaml(d, &[&u1], &[&u1], &[&u1]), &[("ocr", &["ocr-1", "ocr-alias"], &[&u1, &u2]), ("plamo", &["plamo"], &[&u3])])
+    })
+    .await;
+    assert!(report.disabled.is_empty(), "{:?}", report.disabled);
+    let base = (m1.hits.load(Ordering::Relaxed), m2.hits.load(Ordering::Relaxed), m3.hits.load(Ordering::Relaxed));
+    let url = format!("{}/v1/chat/completions", gw.url);
+    let ask = |model: Value| {
+        let url = url.clone();
+        async move { post_json(&url, json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})).await }
+    };
+    let mut seen = Vec::new();
+    for model in ["ocr-1", "ocr-alias", "plamo", "plamo"] {
+        let (status, out) = ask(json!(model)).await;
+        assert_eq!(status, StatusCode::OK);
+        seen.push(out["choices"][0]["message"]["content"].as_str().unwrap().to_string());
+    }
+    assert_eq!(seen, ["1", "2", "3", "3"]);
+    let after = (m1.hits.load(Ordering::Relaxed), m2.hits.load(Ordering::Relaxed), m3.hits.load(Ordering::Relaxed));
+    assert_eq!((after.0 - base.0, after.1 - base.1, after.2 - base.2), (1, 1, 2));
+
+    let (status, out) = ask(json!("gpt-4")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(out["error"]["code"], "model_not_found");
+    for model in [Value::Null, json!(""), json!(1)] {
+        let (status, out) = ask(model.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{model}: {out}");
+    }
+
+    // 每組各自的後端池與健康檢查；chat 為所有群組
+    let st = gw.app.pool.load().status();
+    assert_eq!((st.services["chat/ocr"].len(), st.services["chat/plamo"].len()), (2, 1));
+    let get = |s: &str| reqwest::get(format!("{}/healthcheck/{s}", gw.url));
+    let body: Value = get("chat/ocr").await.unwrap().json().await.unwrap();
+    assert_eq!(body, json!({"status": "ok", "service": "chat/ocr", "healthy": 2, "total": 2}));
+    gw.app.disable_backend(&u3, Some("chat/plamo")).await.unwrap();
+    let resp = get("chat").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "one group down");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["groups"], json!({"ocr": {"healthy": 2, "total": 2}, "plamo": {"healthy": 0, "total": 1}}));
+    assert_eq!(get("chat/nope").await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    // --service chat 套用到所有群組
+    let out = gw.app.disable_backend(&u1, Some("chat")).await.unwrap();
+    assert_eq!(out.messages.len(), 1, "{:?}", out.messages);
+    assert_eq!(gw.app.pool.load().service("embedding").unwrap().backends[0].state(), ai_gateway::backend::BackendState::Enabled);
 }
 
 #[tokio::test]
@@ -408,13 +471,13 @@ async fn healthcheck_per_service_ignores_fallback() {
 async fn chat_is_404_when_not_configured_and_ignored_by_readyz() {
     let (u1, _) = spawn_mock(1).await;
     let (gw, report) = start_gateway(|d| config_yaml(d, &[&u1], &[&u1], &[&u1])).await;
-    assert!(!report.changes.contains_key("chat"));
-    let (status, out) = post_json(&format!("{}/v1/chat/completions", gw.url), json!({"messages": []})).await;
+    assert!(!report.changes.keys().any(|k| k.starts_with("chat")));
+    let (status, out) = post_json(&format!("{}/v1/chat/completions", gw.url), json!({"model": "m", "messages": []})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(out["error"]["message"], "chat service is not configured");
+    assert_eq!(out["error"]["code"], "model_not_found");
     let resp = reqwest::get(format!("{}/readyz", gw.url)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert!(!gw.app.pool.load().status().services.contains_key("chat"));
+    assert!(!gw.app.pool.load().status().services.keys().any(|k| k.starts_with("chat")));
 }
 
 #[tokio::test]
@@ -1022,6 +1085,7 @@ async fn access_log_records_backend_usage() {
     let chat = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
     send("/v1/chat/completions", "usage-chat", chat.clone()).await;
     assert_eq!(access_usage("usage-chat"), json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}));
+    assert_eq!((access_line("usage-chat")["service"].clone(), access_line("usage-chat")["group"].clone()), (json!("chat"), json!("main")));
 
     // SSE：取最後一個非 null 的 usage；client 沒要 usage 時後端不回，也就不記錄
     let mut stream = chat.clone();
@@ -1153,7 +1217,7 @@ async fn control_disable_backend_until_reload() {
     .await;
     let socket = gw._dir.path().join("control.sock");
     tokio::spawn(control::serve(control::bind(&socket).unwrap(), gw.app.clone()));
-    let state = |kind: ServiceKind, i: usize| gw.app.pool.load().service(kind).backends[i].state();
+    let state = |kind: ServiceKind, i: usize| gw.app.pool.load().service(kind.as_str()).unwrap().backends[i].state();
     let send = |cmd: Command| {
         let socket = socket.clone();
         async move { control::send(&socket, &cmd).await.unwrap() }
@@ -1178,7 +1242,7 @@ async fn control_disable_backend_until_reload() {
     assert!(m2.hits.load(Ordering::Relaxed) >= 4);
 
     // 以 url 停用並限定 service；service 無可用後端時警告
-    let reply = send(Command::Disable { backend: u1.clone(), service: Some(ServiceKind::Reranker) }).await;
+    let reply = send(Command::Disable { backend: u1.clone(), service: Some(ServiceKind::Reranker.to_string()) }).await;
     assert_eq!(reply.messages.len(), 1);
     assert!(reply.warnings.iter().any(|w| w.contains("all reranker backends")));
     assert_eq!(state(ServiceKind::Decision, 0), BackendState::Enabled);
@@ -1210,7 +1274,7 @@ async fn control_disable_backend_until_reload() {
     assert_eq!(state(ServiceKind::Embedding, 1), BackendState::Disabled);
     assert_eq!(state(ServiceKind::Embedding, 0), BackendState::Enabled);
     // 編號與 --service 不符時找不到
-    let reply = send(Command::Disable { backend: "1".into(), service: Some(ServiceKind::Embedding) }).await;
+    let reply = send(Command::Disable { backend: "1".into(), service: Some(ServiceKind::Embedding.to_string()) }).await;
     assert!(!reply.ok);
     assert!(reply.error.unwrap().contains("no backend #1 in embedding"));
 
@@ -1233,7 +1297,7 @@ async fn control_enable_backend_after_probe_timeout() {
     let (gw, _) = start_gateway(|d| config_yaml(d, &[&u1, &u2], &[&u1], &[&u1])).await;
     let socket = gw._dir.path().join("control.sock");
     tokio::spawn(control::serve(control::bind(&socket).unwrap(), gw.app.clone()));
-    let state = |kind: ServiceKind, i: usize| gw.app.pool.load().service(kind).backends[i].state();
+    let state = |kind: ServiceKind, i: usize| gw.app.pool.load().service(kind.as_str()).unwrap().backends[i].state();
     let send = |cmd: Command| {
         let socket = socket.clone();
         async move { control::send(&socket, &cmd).await.unwrap() }
@@ -1247,7 +1311,7 @@ async fn control_enable_backend_after_probe_timeout() {
     m1.delay_ms.store(0, Ordering::Relaxed);
 
     // 強制啟用 embedding 的 u1：探測失敗被忽略，之後的 request 會分派給它
-    let reply = send(Command::Enable { backend: u1.clone(), service: Some(ServiceKind::Embedding) }).await;
+    let reply = send(Command::Enable { backend: u1.clone(), service: Some(ServiceKind::Embedding.to_string()) }).await;
     assert!(reply.ok, "{:?}", reply.error);
     assert_eq!(reply.messages.len(), 1);
     assert!(reply.messages[0].ends_with(" enabled"), "{}", reply.messages[0]);

@@ -37,11 +37,11 @@ impl Env {
     }
 
     fn backends(&self, kind: ServiceKind) -> Vec<String> {
-        self.app.pool.load().service(kind).backends.iter().map(|b| b.url.clone()).collect()
+        self.app.pool.load().service(kind.as_str()).unwrap().backends.iter().map(|b| b.url.clone()).collect()
     }
 
     fn requests(&self, kind: ServiceKind) -> Vec<u64> {
-        self.app.pool.load().service(kind).backends.iter().map(|b| b.stats.requests.load(Ordering::Relaxed)).collect()
+        self.app.pool.load().service(kind.as_str()).unwrap().backends.iter().map(|b| b.stats.requests.load(Ordering::Relaxed)).collect()
     }
 
     async fn post(&self, base: &str, path: &str, body: &Value) -> (StatusCode, Value) {

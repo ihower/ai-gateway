@@ -126,17 +126,36 @@ pub async fn decision(State(app): State<Arc<App>>, Extension(log): Extension<Cal
         .unwrap_or_else(|e| e.into_response(Flavor::Plain))
 }
 
-/// `POST /v1/chat/completions`：OpenAI 格式，整包轉發到單一後端，支援 `stream: true` 的 SSE（SPEC §6.5）。
+/// `POST /v1/chat/completions`：OpenAI 格式，依 `model` 欄位找到群組，整包轉發到該群組的單一後端，
+/// 支援 `stream: true` 的 SSE（SPEC §6.5）。
 pub async fn chat_completions(State(app): State<Arc<App>>, Extension(log): Extension<CallLog>, headers: HeaderMap, body: Bytes) -> Response {
     let pool = app.pool.load_full();
-    if !pool.chat.backends.is_empty() {
-        let fwd = Forward::new(&headers, log);
-        return forward_streaming(&pool.chat, "/v1/chat/completions", body, &fwd)
-            .await
-            .unwrap_or_else(|e| e.into_response(Flavor::OpenAi));
+    let model = match request_model(&body) {
+        Ok(m) => m,
+        Err(e) => return e.into_response(Flavor::OpenAi),
+    };
+    let Some(svc) = pool.chat_for_model(&model) else {
+        let message = format!("model {model:?} is not configured");
+        let body = serde_json::json!({"error": {"message": message, "type": "invalid_request_error", "code": "model_not_found"}});
+        return (axum::http::StatusCode::NOT_FOUND, axum::Json(body)).into_response();
+    };
+    log.set_group(svc.name.trim_start_matches("chat/"));
+    let fwd = Forward::new(&headers, log);
+    forward_streaming(svc, "/v1/chat/completions", body, &fwd).await.unwrap_or_else(|e| e.into_response(Flavor::OpenAi))
+}
+
+/// 只讀出 request 的 `model` 欄位；其餘欄位（含 base64 圖片）由 serde 略過、不建立物件。
+fn request_model(body: &[u8]) -> Result<String, GatewayError> {
+    #[derive(serde::Deserialize)]
+    struct ModelOnly<'a> {
+        #[serde(borrow)]
+        model: Option<std::borrow::Cow<'a, str>>,
     }
-    let body = serde_json::json!({"error": {"message": "chat service is not configured", "type": "invalid_request_error", "code": "not_found"}});
-    (axum::http::StatusCode::NOT_FOUND, axum::Json(body)).into_response()
+    let parsed: ModelOnly = serde_json::from_slice(body).map_err(|e| GatewayError::BadRequest(format!("invalid JSON body: {e}")))?;
+    match parsed.model {
+        Some(m) if !m.is_empty() => Ok(m.into_owned()),
+        _ => Err(GatewayError::BadRequest("model is required".to_string())),
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +185,15 @@ mod tests {
         assert_eq!(truncate_chars("一二三", Some(2)), "一二");
         assert_eq!(truncate_chars("一二三", Some(5)), "一二三");
         assert_eq!(truncate_chars("abc", None), "abc");
+    }
+
+    #[test]
+    fn reads_only_the_model_field() {
+        assert_eq!(request_model(br#"{"messages": [{"role": "user", "content": "x\"y"}], "model": "m\u0031"}"#).unwrap(), "m1");
+        assert!(matches!(request_model(br#"{"messages": []}"#), Err(GatewayError::BadRequest(m)) if m == "model is required"));
+        assert!(matches!(request_model(br#"{"model": ""}"#), Err(GatewayError::BadRequest(_))));
+        assert!(matches!(request_model(b"not json"), Err(GatewayError::BadRequest(_))));
+        assert!(matches!(request_model(br#"{"model": 1}"#), Err(GatewayError::BadRequest(_))));
     }
 
     #[test]

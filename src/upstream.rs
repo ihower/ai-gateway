@@ -57,6 +57,7 @@ pub struct CallLog(Arc<Mutex<CallLogInner>>);
 
 #[derive(Default)]
 struct CallLogInner {
+    group: Option<String>,
     items: Option<usize>,
     chunks: Option<usize>,
     attempts: Vec<(String, String)>,
@@ -66,6 +67,8 @@ struct CallLogInner {
 
 /// access log 的摘要。
 pub struct CallSummary {
+    /// chat 群組
+    pub group: Option<String>,
     pub items: Option<usize>,
     pub chunks: Option<usize>,
     /// 「後端 結果」以逗號串接
@@ -76,6 +79,10 @@ pub struct CallSummary {
 }
 
 impl CallLog {
+    pub fn set_group(&self, group: &str) {
+        self.0.lock().unwrap().group = Some(group.to_string());
+    }
+
     pub fn set_items(&self, n: usize) {
         self.0.lock().unwrap().items = Some(n);
     }
@@ -114,7 +121,7 @@ impl CallLog {
     pub fn summary(&self) -> CallSummary {
         let inner = self.0.lock().unwrap();
         let backends = inner.attempts.iter().map(|(url, outcome)| format!("{url} {outcome}")).collect::<Vec<_>>().join(", ");
-        CallSummary { items: inner.items, chunks: inner.chunks, backends, fallback: inner.fallback, usage: inner.usage.clone() }
+        CallSummary { group: inner.group.clone(), items: inner.items, chunks: inner.chunks, backends, fallback: inner.fallback, usage: inner.usage.clone() }
     }
 }
 
@@ -327,7 +334,7 @@ pub async fn call_with_retry<T>(
         match retry.or_else(|| svc.fallback_for(chars).filter(|f| use_fallback && !tried.contains(f))) {
             Some(next) => {
                 let msg = if svc.backends[next].fallback { "falling back" } else { "retrying on another backend" };
-                tracing::warn!(service = %svc.kind, backend = %svc.backends[idx].url, retry_to = %svc.backends[next].url,
+                tracing::warn!(service = %svc.name, backend = %svc.backends[idx].url, retry_to = %svc.backends[next].url,
                     reason = %err.reason(), "{msg}");
                 idx = next;
                 tried.push(idx);
@@ -394,7 +401,7 @@ pub async fn forward_streaming(svc: &ServicePool, path: &str, body: Bytes, fwd: 
                 if !matches!(err, CallError::Connect(_)) {
                     return Err(err.into());
                 }
-                tracing::warn!(service = %svc.kind, backend = %backend.url, reason = %err.reason(), "connect failed, retrying");
+                tracing::warn!(service = %svc.name, backend = %backend.url, reason = %err.reason(), "connect failed, retrying");
                 last_err = Some(err);
             }
         }

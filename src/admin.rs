@@ -12,7 +12,6 @@ use axum::routing::get;
 use serde_json::json;
 
 use crate::backend::{BackendState, LATENCY_BUCKETS};
-use crate::config::ServiceKind;
 use crate::server::App;
 
 pub fn router(app: Arc<App>) -> Router {
@@ -46,13 +45,13 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
     ];
     for (name, kind) in headers {
         let _ = writeln!(out, "# TYPE {name} {kind}");
-        for svc in ServiceKind::ALL {
+        for svc in pool.services() {
             // decision / chat 沒有筆數概念
-            if name == "ai_gateway_backend_items_total" && !svc.counts_items() {
+            if name == "ai_gateway_backend_items_total" && !svc.kind.counts_items() {
                 continue;
             }
-            for b in &pool.service(svc).backends {
-                let labels = format!("service=\"{svc}\",backend=\"{}\"", b.url);
+            for b in &svc.backends {
+                let labels = format!("service=\"{}\",backend=\"{}\"", svc.name, b.url);
                 let s = &b.stats;
                 match name {
                     "ai_gateway_backend_up" => {
